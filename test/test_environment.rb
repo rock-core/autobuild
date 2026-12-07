@@ -217,6 +217,100 @@ module Autobuild
             end
         end
 
+        describe "#export_env_ps1" do
+            before do
+                @export = Environment::ExportedEnvironment.new(Hash.new, [], Hash.new)
+                flexmock(@env).should_receive(:exported_environment).and_return(@export)
+                @sep = "'#{File::PATH_SEPARATOR}'"
+            end
+
+            def export_ps1
+                io = StringIO.new
+                @env.export_env_ps1(io)
+                io.string
+            end
+
+            it "quotes values as PowerShell literals" do
+                @export.set['A'] = ["C:\\it's $(evil)", "b\u2019c"]
+                @export.set['B'] = [false]
+                assert_equal "${env:A} = @('C:\\it''s $(evil)', 'b\u2019\u2019c') "\
+                             "-join #{@sep}\n${env:B} = 'false'\n", export_ps1
+            end
+
+            it "removes unset variables" do
+                @export.unset << 'A'
+                assert_equal "Remove-Item -LiteralPath 'Env:A' "\
+                             "-ErrorAction SilentlyContinue\n", export_ps1
+            end
+
+            it "inserts the inherited value in place of the placeholder" do
+                @export.update['A'] = [%w[a $A $B], %w[c]]
+                assert_equal <<~PS1, export_ps1
+                    if (${env:A}) {
+                        ${env:A} = @('a', ${env:A}, '$B') -join #{@sep}
+                    } else {
+                        ${env:A} = 'c'
+                    }
+                PS1
+            end
+        end
+
+        describe "inheritance on Windows" do
+            before do
+                @original_env = Autobuild::ORIGINAL_ENV.dup
+                Autobuild::ORIGINAL_ENV.delete('PATH')
+                Autobuild::ORIGINAL_ENV['Path'] = "/inherited/bin"
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                @env = Environment.new
+            end
+
+            after do
+                Autobuild::ORIGINAL_ENV.replace(@original_env)
+            end
+
+            it "matches variable names case-insensitively" do
+                @env.inherit 'PATH'
+                assert_equal ["/inherited/bin"], @env.value('PATH')
+            end
+        end
+
+        describe "#isolate" do
+            before do
+                @original_env = Autobuild::ORIGINAL_ENV.dup
+                Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = "val"
+                Autobuild::ORIGINAL_ENV['PATH'] = "/inherited/bin"
+                @env = Environment.new
+                @env.inherit 'AUTOBUILD_TEST', 'PATH'
+            end
+
+            after do
+                Autobuild::ORIGINAL_ENV.replace(@original_env)
+            end
+
+            it "stops inheriting variables" do
+                @env.isolate
+                assert_equal "", @env.resolved_env['AUTOBUILD_TEST']
+                assert_equal %w[AUTOBUILD_TEST],
+                             @env.exported_environment.set.keys & %w[AUTOBUILD_TEST]
+            end
+
+            it "stops inheriting PATH on non-Windows platforms" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(false)
+                @env.isolate
+                refute_includes @env.value('PATH'), "/inherited/bin"
+                assert_includes @env.exported_environment.set.keys, 'PATH'
+            end
+
+            it "keeps inheriting PATH on Windows" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                @env.isolate
+                refute @env.inherit?
+                refute @env.inherit?('AUTOBUILD_TEST')
+                assert_equal ["/inherited/bin"], @env.value('PATH')
+                assert_equal [["$PATH"], []], @env.exported_environment.update['PATH']
+            end
+        end
+
         describe "environment_from_export" do
             before do
                 @export = Environment::ExportedEnvironment.new(
