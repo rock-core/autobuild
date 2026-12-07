@@ -72,6 +72,18 @@ module Autobuild
             end
         end
 
+        describe "#import" do
+            it "passes allow_interactive on to the update" do
+                importer = Importer.new({})
+                pkg = Package.new("test")
+                pkg.importdir = make_tmpdir
+                flexmock(importer).should_receive(:update)
+                                  .with(pkg, hsh(allow_interactive: true))
+                                  .once.and_return(false)
+                importer.import(pkg, allow_interactive: true)
+            end
+        end
+
         describe "retrying imports" do
             before do
                 @importer = Importer.new(retry_count: 3)

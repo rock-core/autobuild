@@ -559,7 +559,9 @@ module Autobuild
                 package.isolate_errors(mark_as_failed: false,
                                        ignore_errors: ignore_errors) do
                     if !checkout_only && package.update?
-                        perform_update(package, checkout_only: false, **options)
+                        perform_update(package, checkout_only: false,
+                                                allow_interactive: allow_interactive,
+                                                **options)
                     elsif Autobuild.verbose
                         package.message "%s: not updating"
                     end
