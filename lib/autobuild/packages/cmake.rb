@@ -21,22 +21,29 @@ module Autobuild
                 @builddir = new
             end
 
-            attr_writer :full_reconfigures
+            attr_writer :full_reconfigures, :generator
 
             def full_reconfigures?
                 @full_reconfigures
             end
 
-            # Global default for the CMake generator to use. If nil (the
-            # default), the -G option will not be given at all. Will work only
-            # if the generator creates makefiles
+            # Global default for the CMake generator to use
             #
-            # It can be overriden on a per-package basis with CMake.generator=
-            attr_accessor :generator
+            # It defaults to Ninja on Windows. Otherwise, or if explicitly set
+            # to nil, the -G option is not given at all, which on Unix selects
+            # the Unix Makefiles generator
+            #
+            # It can be overriden on a per-package basis with CMake#generator=
+            def generator
+                return @generator if defined?(@generator)
+
+                "Ninja" if Autobuild.windows?
+            end
 
             attr_reader :prefix_path, :module_path
 
-            # Arguments that will be passed to the 'make' test target
+            # Arguments that will be passed to the 'make' test target, or to
+            # ctest with non-Makefile generators
             def test_args
                 @test_args ||= ["-V"]
             end
@@ -75,7 +82,8 @@ module Autobuild
             self.class.defines.merge(additional_defines).merge(defines)
         end
 
-        # Arguments to be passed to the 'make' test target
+        # Arguments to be passed to the 'make' test target, or to ctest with
+        # non-Makefile generators
         attr_reader :test_args
 
         # If true, always run cmake before make during the build
@@ -88,9 +96,8 @@ module Autobuild
         # CMake.generator
         attr_writer :generator
 
-        # The CMake generator to use. You must choose one that generates
-        # Makefiles. If not set for this package explicitely, it is using the
-        # global value CMake.generator.
+        # The CMake generator to use. If not set for this package explicitely,
+        # it is using the global value CMake.generator.
         def generator
             @generator || CMake.generator
         end
@@ -289,19 +296,29 @@ module Autobuild
                     if internal_doxygen_mode?
                         run_doxygen
                     else
-                        unless args.empty?
-                            args = ["ARGS=#{args.map { |a| %("#{a}") }.join(' ')}"]
-                        end
-                        run(utility.name,
-                            Autobuild.tool(:make),
-                            "-j#{parallel_build_level}",
-                            target, *args,
+                        run(utility.name, *utility_command(target, args),
                             working_directory: builddir)
                     end
                     yield if block_given?
                 end
 
                 post_process&.call
+            end
+        end
+
+        # The command that builds the given utility target
+        #
+        # With non-Makefile generators, the test target is run with ctest
+        # directly, as it is the only way to pass it arguments
+        def utility_command(target, args)
+            if use_make?
+                args = ["ARGS=#{args.map { |a| %("#{a}") }.join(' ')}"] unless args.empty?
+                [Autobuild.tool(:make), "-j#{parallel_build_level}", target, *args]
+            elsif target == "test"
+                [Autobuild.tool(:ctest), *args]
+            else
+                [Autobuild.tool(:cmake), "--build", ".", "--target", target,
+                 "--parallel", parallel_build_level.to_s]
             end
         end
 
@@ -418,14 +435,21 @@ module Autobuild
             end
         end
 
+        # Whether the builddir has been successfully configured
+        #
+        # Checks for either a Makefile (Unix Makefiles generator) or
+        # build.ninja (Ninja generator) as evidence of configuration.
+        def configured?
+            File.exist?(File.join(builddir, 'Makefile')) ||
+                File.exist?(File.join(builddir, 'build.ninja'))
+        end
+
         def prepare
             # A failed initial CMake configuration leaves a CMakeCache.txt file,
-            # but no Makefile.
+            # but no Makefile/build.ninja.
             #
             # Delete the CMakeCache to force reconfiguration
-            unless File.exist?(File.join(builddir, 'Makefile'))
-                FileUtils.rm_f(cmake_cache)
-            end
+            FileUtils.rm_f(cmake_cache) unless configured?
 
             doc_utility.source_ref_dir = builddir
 
@@ -453,15 +477,12 @@ module Autobuild
 
                     command = ["cmake"]
 
-                    if Autobuild.windows?
-                        command << '-G'
-                        command << "MSYS Makefiles"
-                    end
-
                     all_defines.each do |name, value|
                         command << "-D#{name}=#{value}"
                     end
-                    command << Array(generator).map { |g| "-G#{g}" } if generator
+                    if (cmake_generator = effective_generator)
+                        command << "-G" << cmake_generator
+                    end
                     command << srcdir
 
                     progress_start "configuring CMake for %s",
@@ -500,42 +521,69 @@ module Autobuild
                         run('build', Autobuild.tool(:cmake), '.')
                     end
 
-                    warning_count = 0
-                    Autobuild.make_subcommand(self, 'build') do |line|
-                        needs_display = false
-                        if line =~ /\[\s*(\d+)%\]/
-                            progress "building %s (#{Integer($1)}%)"
-                        elsif line !~ /^(?:Generating|Linking|Scanning|Building|Built)/
-                            warning_count += 1 if line =~ /warning/
-                            if show_make_messages?
-                                current_message += line + "\n"
-                                needs_display = true
-                            end
-                        end
-                        if !needs_display && !current_message.empty?
-                            current_message.split("\n").each do |l|
-                                message "%s: #{l}", :magenta
-                            end
-                            current_message.clear
-                        end
-                    end
-                    current_message.split("\n").each do |l|
-                        message "%s: #{l}", :magenta
-                    end
-                    if warning_count > 0
-                        msg_warning = Autoproj.color("(#{warning_count} warnings)", :bold)
-                        progress_done "built %s #{msg_warning}"
-                    else
-                        progress_done "built %s"
-                    end
+                    run_build(current_message)
                 end
             end
             Autobuild.touch_stamp(buildstamp)
         rescue ::Exception
-            current_message.split("\n").each do |l|
-                message "%s: #{l}", :magenta
-            end
+            display_make_messages(current_message)
             raise
+        end
+
+        # Run the build tool, processing its output for progress and warnings
+        #
+        # Makefile builds go through make_subcommand to use autobuild's job
+        # server, other generators through cmake --build
+        def run_build(current_message)
+            warning_count = 0
+            output_handler = proc do |line|
+                needs_display = false
+                if line =~ /\[\s*(\d+)%\]/
+                    progress "building %s (#{Integer($1)}%)"
+                elsif line =~ %r{^\[(\d+)/(\d+)\]}
+                    progress "building %s (#{Integer($1) * 100 / Integer($2)}%)"
+                elsif line !~ /^(?:Generating|Linking|Scanning|Building|Built)/
+                    warning_count += 1 if line =~ /warning/
+                    if show_make_messages?
+                        current_message << line << "\n"
+                        needs_display = true
+                    end
+                end
+                display_make_messages(current_message) unless needs_display
+            end
+
+            if use_make?
+                Autobuild.make_subcommand(self, 'build', &output_handler)
+            else
+                cmd = [Autobuild.tool(:cmake), '--build', '.',
+                       '--parallel', parallel_build_level.to_s]
+                run('build', *cmd, &output_handler)
+            end
+
+            display_make_messages(current_message)
+            if warning_count > 0
+                msg_warning = Autobuild.color("(#{warning_count} warnings)", :bold)
+                progress_done "built %s #{msg_warning}"
+            else
+                progress_done "built %s"
+            end
+        end
+
+        def display_make_messages(buffer)
+            buffer.each_line { |l| message "%s: #{l.chomp}", :magenta }
+            buffer.clear
+        end
+
+        # The CMake generator as a single string, or nil if CMake should use
+        # its default
+        def effective_generator
+            name = Array(generator).join(" ")
+            name unless name.empty?
+        end
+
+        # Whether the build files are Makefiles that can be run with make
+        def use_make?
+            [nil, "Unix Makefiles"].include?(effective_generator)
         end
 
         # Install the result in prefix
@@ -545,8 +593,13 @@ module Autobuild
         def install
             in_dir(builddir) do
                 progress_start "installing %s", done_message: 'installed %s' do
-                    run('install', Autobuild.tool(:make),
-                        "-j#{parallel_build_level}", 'install')
+                    if use_make?
+                        run('install', Autobuild.tool(:make),
+                            "-j#{parallel_build_level}", 'install')
+                    else
+                        run('install', Autobuild.tool(:cmake),
+                            '--install', '.', '--prefix', prefix)
+                    end
                 end
 
                 delete_obsolete_files if delete_obsolete_files_in_prefix?
