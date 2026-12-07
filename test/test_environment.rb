@@ -336,6 +336,14 @@ module Autobuild
                 assert_equal ["/inherited/bin"], @env.value('PATH')
                 assert_equal [["$PATH"], []], @env.exported_environment.update['PATH']
             end
+
+            it "keeps inheriting PATH on Windows even if it was not marked as inherited" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                env = Environment.new
+                env.isolate
+                env.add_path 'PATH', '/prefix/bin'
+                assert_equal ["/prefix/bin", "/inherited/bin"], env.value('PATH')
+            end
         end
 
         describe "environment_from_export" do
