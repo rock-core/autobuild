@@ -881,6 +881,7 @@ module Autobuild
         # tools (git, cmake, the MSVC toolchain set up by vcvars, ...)
         def isolate
             if Autobuild.windows?
+                inherit 'PATH'
                 @isolation_exceptions << 'PATH'
                 self.inherit = false
             else
