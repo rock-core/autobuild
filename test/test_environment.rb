@@ -6,15 +6,24 @@ module Autobuild
             @env = Environment.new
         end
 
+        def path(*entries)
+            entries.join(File::PATH_SEPARATOR)
+        end
+
+        # Executables are recognized by their extension on Windows
+        def executable_name(name)
+            Autobuild.windows? ? "#{name}.exe" : name
+        end
+
         describe "an inherited environment variable" do
             before do
-                Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = "val1:val0"
+                Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = path('val1', 'val0')
                 @env = Environment.new
                 @env.inherit 'AUTOBUILD_TEST'
             end
 
             it "is available right after the inherit call" do
-                assert_equal "val1:val0", @env["AUTOBUILD_TEST"]
+                assert_equal path('val1', 'val0'), @env["AUTOBUILD_TEST"]
             end
 
             describe "push_path" do
@@ -23,35 +32,35 @@ module Autobuild
                 it "adds the new path at the beginning of the variable, before the inherited environment" do
                     @env.push 'AUTOBUILD_TEST', 'newval1'
                     @env.push 'AUTOBUILD_TEST', 'newval0'
-                    assert_equal 'newval1:newval0:val1:val0',
+                    assert_equal path('newval1', 'newval0', 'val1', 'val0'),
                                  @env.resolved_env['AUTOBUILD_TEST']
                 end
             end
             describe "#env_add_path" do
                 it "does not re-read the inherited environment" do
-                    Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = 'val2:val3'
+                    Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = path('val2', 'val3')
                     @env.add 'AUTOBUILD_TEST', 'newval'
-                    assert_equal 'newval:val1:val0',
+                    assert_equal path('newval', 'val1', 'val0'),
                                  @env.resolved_env['AUTOBUILD_TEST']
                 end
                 it "adds the new path at the end of the variable, before the inherited environment" do
                     @env.add 'AUTOBUILD_TEST', 'newval0'
                     @env.add 'AUTOBUILD_TEST', 'newval1'
-                    assert_equal 'newval1:newval0:val1:val0',
+                    assert_equal path('newval1', 'newval0', 'val1', 'val0'),
                                  @env.resolved_env['AUTOBUILD_TEST']
                 end
             end
             describe "#env_set" do
                 it "does not reinitialize the inherited environment" do
-                    Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = 'val2:val3'
+                    Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = path('val2', 'val3')
                     @env.set 'AUTOBUILD_TEST', 'newval'
-                    assert_equal 'newval:val1:val0', @env.resolved_env['AUTOBUILD_TEST']
+                    assert_equal path('newval', 'val1', 'val0'), @env.resolved_env['AUTOBUILD_TEST']
                 end
                 it "resets the current value to the expected one" do
                     @env.set 'AUTOBUILD_TEST', 'newval0', 'newval1'
-                    assert_equal 'newval0:newval1:val1:val0', @env.resolved_env['AUTOBUILD_TEST']
+                    assert_equal path('newval0', 'newval1', 'val1', 'val0'), @env.resolved_env['AUTOBUILD_TEST']
                     @env.set 'AUTOBUILD_TEST', 'newval2', 'newval3'
-                    assert_equal 'newval2:newval3:val1:val0', @env.resolved_env['AUTOBUILD_TEST']
+                    assert_equal path('newval2', 'newval3', 'val1', 'val0'), @env.resolved_env['AUTOBUILD_TEST']
                 end
             end
             describe "#env_clear" do
@@ -118,7 +127,7 @@ module Autobuild
         end
         describe "a not-inherited environment variable" do
             before do
-                Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = "val1:val0"
+                Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = path('val1', 'val0')
                 @env.reset 'AUTOBUILD_TEST'
             end
 
@@ -126,7 +135,7 @@ module Autobuild
                 it "adds the new path at the beginning of the variable" do
                     @env.push 'AUTOBUILD_TEST', 'newval1'
                     @env.push 'AUTOBUILD_TEST', 'newval0'
-                    assert_equal 'newval1:newval0',
+                    assert_equal path('newval1', 'newval0'),
                                  @env.resolved_env['AUTOBUILD_TEST']
                 end
             end
@@ -134,7 +143,7 @@ module Autobuild
                 it "adds the new path at the end of the variable" do
                     @env.add 'AUTOBUILD_TEST', 'newval0'
                     @env.add 'AUTOBUILD_TEST', 'newval1'
-                    assert_equal 'newval1:newval0',
+                    assert_equal path('newval1', 'newval0'),
                                  @env.resolved_env['AUTOBUILD_TEST']
                 end
             end
@@ -179,7 +188,7 @@ module Autobuild
 
             it "returns the first executable file matching the name in PATH by default" do
                 @env.set 'PATH', @tempdir
-                path = File.join(@tempdir, 'test')
+                path = File.join(@tempdir, executable_name('test'))
                 FileUtils.touch path
                 File.chmod 0o755, path
                 assert_equal path, @env.find_executable_in_path('test')
@@ -193,7 +202,7 @@ module Autobuild
                 other_dir = make_tmpdir
                 @env.set 'PATH', @tempdir, other_dir
                 FileUtils.touch File.join(@tempdir, 'test')
-                path = File.join(other_dir, 'test')
+                path = File.join(other_dir, executable_name('test'))
                 FileUtils.touch path
                 File.chmod 0o755, path
                 assert_equal path, @env.find_executable_in_path('test')
@@ -202,8 +211,8 @@ module Autobuild
             it "ignores non-files" do
                 other_dir = make_tmpdir
                 @env.set 'PATH', @tempdir, other_dir
-                FileUtils.mkdir File.join(@tempdir, 'test')
-                path = File.join(other_dir, 'test')
+                FileUtils.mkdir File.join(@tempdir, executable_name('test'))
+                path = File.join(other_dir, executable_name('test'))
                 FileUtils.touch path
                 File.chmod 0o755, path
                 assert_equal path, @env.find_executable_in_path('test')
@@ -354,13 +363,13 @@ module Autobuild
 
             it "injects the current value in the placeholder for 'update' values" do
                 @export.update['BLA'] = [%w[a b $BLA c], []]
-                assert_equal Hash['BLA' => 'a:b:1:c'], Environment.
+                assert_equal Hash['BLA' => path('a', 'b', '1', 'c')], Environment.
                     environment_from_export(@export, 'BLA' => '1')
             end
 
             it "returns the without-inheritance value if the current env entry is unset" do
                 @export.update['BLA'] = [%w[a b $BLA c], %w[d e f]]
-                assert_equal Hash['BLA' => 'd:e:f'], Environment.
+                assert_equal Hash['BLA' => path('d', 'e', 'f')], Environment.
                     environment_from_export(@export, Hash.new)
             end
         end
