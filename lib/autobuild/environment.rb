@@ -783,15 +783,32 @@ module Autobuild
         end
 
         def self.find_executable_in_path(file, entries)
+            candidates = executable_candidates(file)
             entries.each do |dir|
-                full = File.join(dir, file)
-                begin
-                    stat = File.stat(full)
-                    return full if stat.file? && stat.executable?
-                rescue ::Exception # rubocop:disable Lint/SuppressedException
+                candidates.each do |name|
+                    full = File.join(dir, name)
+                    begin
+                        stat = File.stat(full)
+                        return full if stat.file? && stat.executable?
+                    rescue ::Exception # rubocop:disable Lint/SuppressedException
+                    end
                 end
             end
             nil
+        end
+
+        # The file names under which the executable +file+ can be found
+        #
+        # On Windows, a command without extension resolves to the same name
+        # with any of the extensions listed in PATHEXT appended
+        def self.executable_candidates(file)
+            return [file] unless Autobuild.windows?
+
+            exts = (ENV['PATHEXT'] || '.COM;.EXE;.BAT;.CMD')
+                   .split(';').reject(&:empty?).map(&:downcase)
+            return [file] if exts.include?(File.extname(file).downcase)
+
+            [file] + exts.map { |ext| "#{file}#{ext}" }
         end
 
         def find_in_path(file, path_var = 'PATH')

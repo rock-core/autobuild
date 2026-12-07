@@ -190,6 +190,31 @@ module Autobuild
                 File.chmod 0o755, path
                 assert_equal path, @env.find_executable_in_path('test')
             end
+
+            it "resolves a command name with the PATHEXT extensions on Windows" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                pathext = ENV['PATHEXT']
+                ENV['PATHEXT'] = '.COM;.EXE'
+                @env.set 'PATH', @tempdir
+                path = File.join(@tempdir, 'test.exe')
+                FileUtils.touch path
+                File.chmod 0o755, path
+                assert_equal path, @env.find_executable_in_path('test')
+            ensure
+                ENV['PATHEXT'] = pathext
+            end
+
+            it "appends PATHEXT to names that contain a dot on Windows" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                pathext = ENV['PATHEXT']
+                ENV['PATHEXT'] = '.EXE'
+                assert_equal %w[python3.11 python3.11.exe],
+                             Environment.executable_candidates('python3.11')
+                assert_equal %w[python.EXE],
+                             Environment.executable_candidates('python.EXE')
+            ensure
+                ENV['PATHEXT'] = pathext
+            end
         end
 
         describe "environment_from_export" do
