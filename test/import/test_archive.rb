@@ -262,7 +262,7 @@ class TestTarImporter < Minitest::Test
 
     def test_it_does_not_delete_a_locally_specified_archive_on_error
         dummy_tar = File.join(@datadir, "dummy.tar")
-        FileUtils.touch dummy_tar
+        File.write dummy_tar, "not a tar archive"
         importer = TarImporter.new "file://#{dummy_tar}"
         pkg = Package.new 'tarimport'
         assert_raises(Autobuild::SubcommandFailed) { importer.checkout(pkg) }
