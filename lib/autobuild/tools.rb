@@ -35,7 +35,7 @@ module Autobuild
                 # Delete the current entry given that it is invalid
                 programs_in_path.delete(name)
                 path =
-                    if current[0, 1] == "/"
+                    if Pathname.new(current).absolute?
                         # This is already a full path
                         current
                     else
