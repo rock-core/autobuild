@@ -98,6 +98,24 @@ module Autobuild
                 refute @env["CMAKE_MODULE_PATH"]
             end
         end
+        describe "PATH from prefixes" do
+            before do
+                @prefix = make_tmpdir
+                FileUtils.mkdir_p File.join(@prefix, "bin")
+                FileUtils.mkdir_p File.join(@prefix, "Scripts")
+            end
+            it "adds bin" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(false)
+                @env.add_prefix(@prefix, ["PATH"])
+                assert_equal [File.join(@prefix, "bin")], @env.value("PATH", inheritance_mode: :ignore)
+            end
+            it "also adds python's Scripts on Windows" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                @env.add_prefix(@prefix, ["PATH"])
+                assert_equal [File.join(@prefix, "bin"), File.join(@prefix, "Scripts")].sort,
+                             @env.value("PATH", inheritance_mode: :ignore).sort
+            end
+        end
         describe "a not-inherited environment variable" do
             before do
                 Autobuild::ORIGINAL_ENV['AUTOBUILD_TEST'] = "val1:val0"
