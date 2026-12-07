@@ -28,6 +28,7 @@ Gem::Specification.new do |s|
     s.add_runtime_dependency "net-smtp"
     s.add_runtime_dependency "pastel", "~> 0.7.0"
     s.add_runtime_dependency "rake", "~> 13.0"
+    s.add_runtime_dependency "rexml"
     s.add_runtime_dependency 'tty-cursor', '~> 0.7.0'
     s.add_runtime_dependency 'tty-prompt', '~> 0.21.0'
     s.add_runtime_dependency 'tty-screen', '~> 0.8.0'
