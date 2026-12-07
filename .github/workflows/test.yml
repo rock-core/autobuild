@@ -14,6 +14,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
         ruby-version: ["4.0", "3.4", "3.3", "3.2", "3.1", "3.0", "2.7", "2.5"]
+        include:
+          - os: windows-latest
+            ruby-version: "3.4"
+          - os: windows-latest
+            ruby-version: "3.3"
 
     steps:
     - uses: actions/checkout@v7
@@ -27,7 +32,11 @@ jobs:
     - name: Remove vscode gems
       run: bundle config set --local without vscode
     - name: Install subversion
+      if: runner.os == 'Linux'
       run: sudo apt-get update && sudo apt-get install -y subversion
+    - name: Install ninja
+      if: runner.os == 'Windows'
+      run: choco install ninja --no-progress
     - name: Install dependencies
       run: bundle install
     - name: Enable file transport in git
