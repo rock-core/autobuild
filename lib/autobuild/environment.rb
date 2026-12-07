@@ -772,9 +772,13 @@ module Autobuild
 
         # Updates the environment when a new prefix has been added
         def add_prefix(newprefix, includes = nil)
-            if (!includes || includes.include?('PATH')) &&
-               File.directory?("#{newprefix}/bin")
-                add_path('PATH', "#{newprefix}/bin")
+            if !includes || includes.include?('PATH')
+                # Python installs scripts in Scripts/ on Windows
+                bindirs = Autobuild.windows? ? %w[bin Scripts] : %w[bin]
+                bindirs.each do |dir|
+                    path = File.join(newprefix, dir)
+                    add_path('PATH', path) if File.directory?(path)
+                end
             end
 
             if !includes || includes.include?('PKG_CONFIG_PATH')
