@@ -95,6 +95,13 @@ module Autobuild
                 package.generator = "Ninja Multi-Config"
                 refute package.use_make?
             end
+
+            it "uses the generator recorded in the CMake cache once configured" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(false)
+                FileUtils.mkdir_p package.builddir
+                File.write(package.cmake_cache, "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                refute package.use_make?
+            end
         end
 
         describe "test_args" do
