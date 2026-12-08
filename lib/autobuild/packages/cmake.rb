@@ -33,6 +33,10 @@ module Autobuild
             # to nil, the -G option is not given at all, which on Unix selects
             # the Unix Makefiles generator
             #
+            # Builds with generators other than Unix Makefiles do not share
+            # autobuild's job server, so concurrent package builds may run
+            # more than {Autobuild.parallel_build_level} jobs in total
+            #
             # It can be overriden on a per-package basis with CMake#generator=
             def generator
                 return @generator if defined?(@generator)
@@ -534,6 +538,10 @@ module Autobuild
         #
         # Makefile builds go through make_subcommand to use autobuild's job
         # server, other generators through cmake --build
+        #
+        # Non-Makefile builds do not share autobuild's job server: each one
+        # runs up to {#parallel_build_level} jobs, regardless of how many
+        # packages are being built concurrently
         def run_build(current_message)
             warning_count = 0
             output_handler = proc do |line|
@@ -581,9 +589,26 @@ module Autobuild
             name unless name.empty?
         end
 
+        # The generator recorded in the CMake cache, or nil if the package is
+        # not configured yet
+        def cached_generator
+            return unless File.file?(cmake_cache)
+
+            File.foreach(cmake_cache, encoding: "BINARY") do |line|
+                if (m = /^CMAKE_GENERATOR:INTERNAL=(.*)$/.match(line))
+                    return m[1].strip
+                end
+            end
+            nil
+        end
+
         # Whether the build files are Makefiles that can be run with make
+        #
+        # Once configured, the generator CMake actually used is authoritative,
+        # as it may come from the CMAKE_GENERATOR environment variable or
+        # CMake's platform default when {#generator} is nil
         def use_make?
-            [nil, "Unix Makefiles"].include?(effective_generator)
+            [nil, "Unix Makefiles"].include?(cached_generator || effective_generator)
         end
 
         # Install the result in prefix
