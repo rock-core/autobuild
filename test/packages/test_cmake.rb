@@ -54,8 +54,12 @@ module Autobuild
                     with('configure', any, any, any, any,
                          '-G', package.effective_generator, package.srcdir).
                     once.pass_thru
+                build_args = ['build', 'cmake', '--build', '.', '--parallel', any]
+                if package.effective_generator.start_with?("Ninja")
+                    build_args += ['--', '-l', any]
+                end
                 flexmock(package).should_receive(:run).
-                    with('build', 'cmake', '--build', '.', '--parallel', any).
+                    with(*build_args).
                     with_block.once.pass_thru
                 flexmock(package).should_receive(:run).
                     with('install', 'cmake', '--install', '.', '--prefix', package.prefix).
@@ -101,6 +105,37 @@ module Autobuild
                 FileUtils.mkdir_p package.builddir
                 File.write(package.cmake_cache, "CMAKE_GENERATOR:INTERNAL=Ninja\n")
                 refute package.use_make?
+            end
+
+            it "uses make with the other GNU Makefile generators" do
+                package.generator = "MSYS Makefiles"
+                assert package.use_make?
+                package.generator = "MinGW Makefiles"
+                assert package.use_make?
+                package.generator = "NMake Makefiles"
+                refute package.use_make?
+            end
+
+            it "clears the CMake configuration if the generator changed" do
+                package.generator = "Ninja"
+                cmake_files = File.join(package.builddir, "CMakeFiles")
+                FileUtils.mkdir_p cmake_files
+                FileUtils.touch File.join(package.builddir, "Makefile")
+                File.write(package.cmake_cache,
+                           "CMAKE_GENERATOR:INTERNAL=MSYS Makefiles\n")
+                package.prepare
+                refute File.exist?(package.cmake_cache)
+                refute File.exist?(cmake_files)
+            end
+
+            it "keeps the CMake configuration if the generator is unchanged" do
+                package.generator = "Ninja"
+                FileUtils.mkdir_p package.builddir
+                FileUtils.touch File.join(package.builddir, "build.ninja")
+                File.write(package.cmake_cache, "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                flexmock(package).should_receive(:defines_changed?).and_return(false)
+                package.prepare
+                assert File.exist?(package.cmake_cache)
             end
         end
 
