@@ -33,9 +33,9 @@ module Autobuild
             # to nil, the -G option is not given at all, which on Unix selects
             # the Unix Makefiles generator
             #
-            # Builds with generators other than Unix Makefiles do not share
-            # autobuild's job server, so concurrent package builds may run
-            # more than {Autobuild.parallel_build_level} jobs in total
+            # Builds with non-Makefile generators do not share autobuild's job
+            # server, so concurrent package builds may run more than
+            # {Autobuild.parallel_build_level} jobs in total
             #
             # It can be overriden on a per-package basis with CMake#generator=
             def generator
@@ -455,6 +455,15 @@ module Autobuild
             # Delete the CMakeCache to force reconfiguration
             FileUtils.rm_f(cmake_cache) unless configured?
 
+            # CMake refuses to reuse a build directory configured with another
+            # generator, so start from scratch if the generator changed
+            if generator_changed?
+                message "%s: CMake generator changed to #{effective_generator}, "\
+                        "clearing the CMake cache"
+                FileUtils.rm_f cmake_cache
+                FileUtils.rm_rf File.join(builddir, "CMakeFiles")
+            end
+
             doc_utility.source_ref_dir = builddir
 
             if File.exist?(cmake_cache)
@@ -541,7 +550,9 @@ module Autobuild
         #
         # Non-Makefile builds do not share autobuild's job server: each one
         # runs up to {#parallel_build_level} jobs, regardless of how many
-        # packages are being built concurrently
+        # packages are being built concurrently. Ninja is additionally given
+        # a load limit of {#parallel_build_level}, so that concurrent package
+        # builds do not oversubscribe the machine for long
         def run_build(current_message)
             warning_count = 0
             output_handler = proc do |line|
@@ -565,6 +576,9 @@ module Autobuild
             else
                 cmd = [Autobuild.tool(:cmake), '--build', '.',
                        '--parallel', parallel_build_level.to_s]
+                if build_generator&.start_with?("Ninja")
+                    cmd += ['--', '-l', parallel_build_level.to_s]
+                end
                 run('build', *cmd, &output_handler)
             end
 
@@ -602,13 +616,32 @@ module Autobuild
             nil
         end
 
-        # Whether the build files are Makefiles that can be run with make
+        # Whether an explicitly selected generator differs from the one the
+        # build directory was configured with
+        def generator_changed?
+            explicit = effective_generator
+            cached = cached_generator
+            explicit && cached && explicit != cached
+        end
+
+        # The generator the build files are, or will be, generated with
         #
         # Once configured, the generator CMake actually used is authoritative,
         # as it may come from the CMAKE_GENERATOR environment variable or
         # CMake's platform default when {#generator} is nil
+        def build_generator
+            cached_generator || effective_generator
+        end
+
+        # Generators that produce GNU Makefiles, which can be run with make and
+        # autobuild's job server
+        MAKEFILE_GENERATORS =
+            ["Unix Makefiles", "MSYS Makefiles", "MinGW Makefiles"].freeze
+
+        # Whether the build files are Makefiles that can be run with make
         def use_make?
-            [nil, "Unix Makefiles"].include?(cached_generator || effective_generator)
+            generator = build_generator
+            !generator || MAKEFILE_GENERATORS.include?(generator)
         end
 
         # Install the result in prefix
