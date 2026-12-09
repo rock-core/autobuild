@@ -90,9 +90,7 @@ module Autobuild
         def untar(file)
             file = File.expand_path(file, data_dir)
             dir = tempdir
-            Dir.chdir(dir) do
-                system("tar xf #{file}")
-            end
+            system(Autobuild.tool('tar'), "xf", file, chdir: dir)
 
             dir
         end

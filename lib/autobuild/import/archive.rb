@@ -23,6 +23,15 @@ module Autobuild
         # Known URI schemes for +url+ on windows
         WINDOWS_VALID_URI_SCHEMES = %w[file http https].freeze
 
+        # Path to the tar shipped with Windows (bsdtar, since Windows 10 1803)
+        #
+        # It is the default tar on Windows, as a GNU tar that comes first in
+        # PATH (e.g. Git for Windows') interprets C:/ paths as remote hosts
+        # and has no xz support
+        def self.windows_system_tar
+            File.join(ENV.fetch("SystemRoot", "C:/Windows"), "System32", "tar.exe")
+        end
+
         class << self
             # The directory in which downloaded files are saved
             #
@@ -165,21 +174,6 @@ module Autobuild
             true
         end
 
-        def extract_tar_gz(io, target)
-            Gem::Package::TarReader.new(io).each do |entry|
-                newname = File.join(
-                    target, File.basename(entry.full_name))
-                FileUtils.mkdir_p(newname) if entry.directory?
-                if entry.file?
-                    dir = File.dirname(newname)
-                    FileUtils.mkdir_p(dir) unless File.directory?(dir)
-                    File.open(newname, "wb") do |file|
-                        file.write(entry.read)
-                    end
-                end
-            end
-        end
-
         def update_needed?(package)
             return true  unless File.file?(cachefile)
             return false unless update_cached_file?
@@ -275,7 +269,7 @@ module Autobuild
         end
 
         def read_cachefile_digest
-            Digest::SHA1.hexdigest File.read(cachefile)
+            Digest::SHA1.hexdigest File.binread(cachefile)
         end
 
         # Fingerprint for archive importer, we are using
@@ -422,10 +416,6 @@ module Autobuild
                 ArchiveImporter.find_mode_from_filename(filename) ||
                 @mode
 
-            if Autobuild.windows? && (mode != Gzip)
-                raise ConfigException, "only gzipped tar archives "\
-                    "are supported on Windows"
-            end
             @user = options[:user]
             @password = options[:password]
             if @user && !%w[http https].include?(@url.scheme)
@@ -543,17 +533,7 @@ module Autobuild
                 FileUtils.mkdir_p package.srcdir
                 cmd = ["x#{TAR_OPTION[mode]}f", cachefile, '-C', package.srcdir]
                 cmd << '--strip-components=1' unless @options[:no_subdirectory]
-
-                if Autobuild.windows?
-                    io = if mode == Plain
-                             File.open(cachefile, 'r')
-                         else
-                             Zlib::GzipReader.open(cachefile)
-                         end
-                    extract_tar_gz(io, package.srcdir)
-                else
-                    package.run(:import, Autobuild.tool('tar'), *cmd)
-                end
+                package.run(:import, Autobuild.tool('tar'), *cmd)
             end
             write_checkout_digest_stamp(package)
             true
@@ -575,5 +555,9 @@ module Autobuild
     # DEPRECATED. Use Autobuild.archive instead.
     def self.tar(source, options = {})
         ArchiveImporter.new(source, options)
+    end
+
+    if windows? && File.file?(ArchiveImporter.windows_system_tar)
+        programs['tar'] ||= ArchiveImporter.windows_system_tar
     end
 end

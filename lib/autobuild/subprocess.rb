@@ -77,7 +77,9 @@ module Autobuild
     def self.autodetect_processor_count
         return @processor_count if @processor_count
 
-        if File.file?('/proc/cpuinfo')
+        if Autobuild.windows?
+            @processor_count = Etc.nprocessors
+        elsif File.file?('/proc/cpuinfo')
             cpuinfo = File.readlines('/proc/cpuinfo')
             physical_ids  = []
             core_count    = []
@@ -251,11 +253,6 @@ module Autobuild::Subprocess # rubocop:disable Style/ClassAndModuleChildren
             end
         end
 
-        if Autobuild.windows?
-            windows_support(options, command)
-            return
-        end
-
         logname = compute_log_path(target_name, phase, logdir)
 
         status, subcommand_output = open_logfile(logname) do |logfile|
@@ -290,7 +287,7 @@ module Autobuild::Subprocess # rubocop:disable Style/ClassAndModuleChildren
                 raise Failed.new(nil, false), "command '#{command.first}' not found"
             end
 
-            if Autobuild.nice
+            if Autobuild.nice && defined?(Process::PRIO_PROCESS)
                 Process.setpriority(Process::PRIO_PROCESS, pid, Autobuild.nice)
             end
 
@@ -391,16 +388,6 @@ module Autobuild::Subprocess # rubocop:disable Style/ClassAndModuleChildren
         else
             raise Failed.new(status.exitstatus, nil),
                   "'#{command.join(' ')}' returned status #{status.exitstatus}"
-        end
-    end
-
-    def self.windows_support(options, command)
-        Dir.chdir(options[:working_directory]) do
-            unless system(*command)
-                exit_code = $CHILD_STATUS.exitstatus
-                raise Failed.new(exit_code, nil),
-                      "'#{command.join(' ')}' returned status #{exit_code}"
-            end
         end
     end
 

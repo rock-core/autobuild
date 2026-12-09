@@ -9,5 +9,8 @@ Rake::TestTask.new(:test) do |t|
 
     test_files = Rake::FileList['test/**/test_*.rb']
     test_files.exclude('test/import/test_cvs.rb') unless File.executable?('/usr/bin/cvs')
+    svn_available =
+        system("svn", "--version", "--quiet", out: File::NULL, err: File::NULL)
+    test_files.exclude('test/import/test_svn.rb') unless svn_available
     t.test_files = test_files
 end

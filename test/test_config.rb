@@ -42,9 +42,14 @@ describe Autobuild do
             FileUtils.touch(full_tool_path)
         end
 
+        # Executables are recognized by their extension on Windows
+        def executable_tool_path
+            Autobuild.windows? ? "#{full_tool_path}.exe" : full_tool_path
+        end
+
         def create_test_executable
-            create_test_file
-            FileUtils.chmod 0o755, full_tool_path
+            FileUtils.touch(executable_tool_path)
+            FileUtils.chmod 0o755, executable_tool_path
         end
 
         it "should raise ArgumentError if the tool is not present in path" do
@@ -60,21 +65,21 @@ describe Autobuild do
         end
         it "should return the full path to the resolved tool if the tool is present in path and is executable" do
             create_test_executable
-            assert_equal full_tool_path, Autobuild.tool_in_path('bla', env: @env)
+            assert_equal executable_tool_path, Autobuild.tool_in_path('bla', env: @env)
         end
         it "should update the cache to the resolved value" do
             create_test_executable
             Autobuild.tool_in_path('bla', env: @env)
-            assert_equal [full_tool_path, 'a_test_name', @tempdir], Autobuild.programs_in_path['bla'], "cached value mismatch"
+            assert_equal [executable_tool_path, 'a_test_name', @tempdir], Autobuild.programs_in_path['bla'], "cached value mismatch"
         end
         it "should not re-hit the filesystem if the cache is up to date" do
             Autobuild.programs_in_path['bla'] = ['bla', 'a_test_name', @tempdir]
             assert_equal 'bla', Autobuild.tool_in_path('bla', env: @env)
         end
         it "should work fine if the tool is set to a full path" do
-            flexmock(Autobuild).should_receive(:tool).with('bla').and_return(full_tool_path)
+            flexmock(Autobuild).should_receive(:tool).with('bla').and_return(executable_tool_path)
             create_test_executable
-            assert_equal full_tool_path, Autobuild.tool_in_path('bla', env: @env)
+            assert_equal executable_tool_path, Autobuild.tool_in_path('bla', env: @env)
         end
     end
 

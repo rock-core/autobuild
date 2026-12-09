@@ -20,6 +20,12 @@ module Autobuild
             @source2 = File.join(tempdir, 'source2')
             File.open(@source1, 'w+') { |f| f.write(@example1) }
             File.open(@source2, 'w+') { |f| f.write(@example2) }
+
+            # Portable equivalents of cat and pwd, which are not available on
+            # Windows
+            @cat = [Gem.ruby, "-e",
+                    "$stdout.binmode; ARGF.each_line { |l| $stdout.write(l) }"]
+            @pwd = [Gem.ruby, "-e", "puts Dir.pwd"]
         end
 
         after do
@@ -29,26 +35,26 @@ module Autobuild
 
         describe "basic execution behavior" do
             it "executes a subcommand and returns the command output" do
-                result = Subprocess.run("test", "phase", "cat", @source1)
+                result = Subprocess.run("test", "phase", *@cat, @source1)
                 assert_equal @example1.chomp.split("\n"), result
             end
 
             it "raises SubcommandFailed if the command failed" do
                 e = assert_raises(SubcommandFailed) do
                     Subprocess.run(
-                        "test", "phase", "cat", "/does/not/exist",
+                        "test", "phase", *@cat, "/does/not/exist",
                         env: { "LANG" => "C" }
                     )
                 end
 
-                assert_equal "cat /does/not/exist", e.command
+                assert_equal [*@cat, "/does/not/exist"].join(" "), e.command
                 assert_equal 1, e.status
                 assert_match(/No such file or directory/, e.output.first)
             end
 
             it "sets the SubcommandFailed retry flag to false by default" do
                 e = assert_raises(SubcommandFailed) do
-                    Subprocess.run("test", "phase", "cat", "/does/not/exist")
+                    Subprocess.run("test", "phase", *@cat, "/does/not/exist")
                 end
                 refute e.retry?
             end
@@ -56,7 +62,8 @@ module Autobuild
             it "sets the SubcommandFailed retry flag to true "\
                "if the retry argument is true" do
                 e = assert_raises(SubcommandFailed) do
-                    Subprocess.run("test", "phase", "cat", "/does/not/exist", retry: true)
+                    Subprocess.run("test", "phase", *@cat, "/does/not/exist",
+                                   retry: true)
                 end
                 assert e.retry?
             end
@@ -70,7 +77,8 @@ module Autobuild
 
             it "passes the given environment" do
                 result = Subprocess.run(
-                    "test", "phase", "sh", "-c", "echo $FOO", env: { "FOO" => "TEST" }
+                    "test", "phase", Gem.ruby, "-e", "puts ENV['FOO']",
+                    env: { "FOO" => "TEST" }
                 )
                 assert_equal ["TEST"], result
             end
@@ -78,7 +86,7 @@ module Autobuild
             it "executes the command in the provided working directory, if given" do
                 dir = make_tmpdir
                 result = Subprocess.run(
-                    "test", "phase", "pwd",
+                    "test", "phase", *@pwd,
                     working_directory: dir
                 )
                 assert_equal [dir], result
@@ -86,7 +94,7 @@ module Autobuild
 
             it "yields the command output if a block is given" do
                 lines = []
-                result = Subprocess.run("test", "phase", "cat", @source1) do |line|
+                result = Subprocess.run("test", "phase", *@cat, @source1) do |line|
                     lines << line
                 end
                 assert_equal @example1.chomp.split("\n"), lines
@@ -98,7 +106,7 @@ module Autobuild
                 stdout = []
                 block = []
                 flexmock(STDOUT).should_receive(:puts).and_return { |line| stdout << line }
-                result = Subprocess.run("test", "phase", "cat", @source1) do |line|
+                result = Subprocess.run("test", "phase", *@cat, @source1) do |line|
                     block << line
                 end
 
@@ -111,6 +119,8 @@ module Autobuild
 
             it "reports that a command was terminated by a signal "\
                "from within the error message" do
+                skip "POSIX signals are not available on Windows" if Autobuild.windows?
+
                 e = assert_raises(SubcommandFailed) do
                     Subprocess.run("test", "phase", "sh", "-c", "kill -KILL $$")
                 end
@@ -119,6 +129,8 @@ module Autobuild
             end
 
             it "raises Interrupt if the command was killed with SIGINT" do
+                skip "POSIX signals are not available on Windows" if Autobuild.windows?
+
                 assert_raises(Interrupt) do
                     Subprocess.run("test", "phase", "sh", "-c", "kill -INT $$")
                 end
@@ -128,7 +140,7 @@ module Autobuild
         describe "input handling" do
             it "passes data from the file in 'input' to the subprocess" do
                 result = Autobuild::Subprocess.run(
-                    "test", "phase", "cat", input: @source1
+                    "test", "phase", *@cat, input: @source1
                 )
                 assert_equal @example1.chomp.split("\n"), result
             end
@@ -137,7 +149,7 @@ module Autobuild
                 result = File.open(@source1) do |source1_io|
                     File.open(@source2) do |source2_io|
                         Autobuild::Subprocess.run(
-                            "test", "phase", "cat",
+                            "test", "phase", *@cat,
                             input_streams: [source1_io, source2_io]
                         )
                     end
@@ -152,52 +164,52 @@ module Autobuild
 
         describe "log file management" do
             it "saves the subcommand output to a log file" do
-                Subprocess.run("test", "phase", "cat", @source1)
+                Subprocess.run("test", "phase", *@cat, @source1)
                 actual = File.read(File.join(Autobuild.logdir, "test-phase.log"))
                 actual_lines = actual.split("\n")
 
                 expected_lines = @example1.chomp.split("\n")
-                assert_match Regexp.new(Regexp.quote("cat #{@source1}")), actual
+                assert_match Regexp.new(Regexp.quote([*@cat, @source1].join(" "))), actual
                 assert_equal expected_lines, actual_lines[-(expected_lines.size + 2)..-3]
             end
 
             it "handles package names with slashes" do
-                Subprocess.run("dir/test", "phase", "cat", @source1)
+                Subprocess.run("dir/test", "phase", *@cat, @source1)
                 actual = File.read(File.join(Autobuild.logdir, "dir", "test-phase.log"))
                 actual_lines = actual.split("\n")
 
                 expected_lines = @example1.chomp.split("\n")
-                assert_match Regexp.new(Regexp.quote("cat #{@source1}")), actual
+                assert_match Regexp.new(Regexp.quote([*@cat, @source1].join(" "))), actual
                 assert_equal expected_lines, actual_lines[-(expected_lines.size + 2)..-3]
             end
 
             it "appends to an old logfile if Autobuild.keep_oldlogs is set" do
                 Autobuild.keep_oldlogs = true
                 File.write(File.join(Autobuild.logdir, "test-phase.log"), "old content")
-                Subprocess.run("test", "phase", "cat", @source1)
+                Subprocess.run("test", "phase", *@cat, @source1)
 
                 actual = File.read(File.join(Autobuild.logdir, "test-phase.log"))
                 assert_equal "old content\n", actual.each_line.first
-                assert_match Regexp.new(Regexp.quote("cat #{@source1}")), actual
+                assert_match Regexp.new(Regexp.quote([*@cat, @source1].join(" "))), actual
             end
 
             it "overwrites an old logfile if Autobuild.keep_oldlogs is unset" do
                 Autobuild.keep_oldlogs = false
                 File.write(File.join(Autobuild.logdir, "test-phase.log"), "old content")
-                Subprocess.run("test", "phase", "cat", @source1)
+                Subprocess.run("test", "phase", *@cat, @source1)
 
                 actual = File.read(File.join(Autobuild.logdir, "test-phase.log"))
                 refute_equal "old content\n", actual.each_line.first
-                assert_match Regexp.new(Regexp.quote("cat #{@source1}")), actual
+                assert_match Regexp.new(Regexp.quote([*@cat, @source1].join(" "))), actual
             end
 
             it "always keeps a logfile that was produced in the same run" do
                 Autobuild.keep_oldlogs = false
-                Subprocess.run("test", "phase", "cat", @source1)
-                Subprocess.run("test", "phase", "cat", @source2)
+                Subprocess.run("test", "phase", *@cat, @source1)
+                Subprocess.run("test", "phase", *@cat, @source2)
                 actual = File.read(File.join(Autobuild.logdir, "test-phase.log"))
-                assert_match Regexp.new(Regexp.quote("cat #{@source1}")), actual
-                assert_match Regexp.new(Regexp.quote("cat #{@source2}")), actual
+                assert_match Regexp.new(Regexp.quote([*@cat, @source1].join(" "))), actual
+                assert_match Regexp.new(Regexp.quote([*@cat, @source2].join(" "))), actual
             end
         end
     end
