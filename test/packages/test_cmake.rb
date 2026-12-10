@@ -30,25 +30,113 @@ module Autobuild
             make_cmake_lists("install(FILES contents.txt DESTINATION txt)")
             flexmock(package).should_receive(:configure).
                 once.pass_thru
-            flexmock(Autobuild).should_receive(:make_subcommand).
-                with(package, 'build').with_block.once.pass_thru
             # prepare is for the gnumake detection, which is cached
             flexmock(package).should_receive(:run).
                 with('prepare', any, any).
                 at_most.once.pass_thru
             flexmock(package).should_receive(:run).
-                with('configure', any, any, any, any, package.srcdir).
-                once.pass_thru
-            flexmock(package).should_receive(:run).
                 with('build', 'cmake', '.').
                 once.pass_thru
-            flexmock(package).should_receive(:run).
-                with('build', 'make', any).with_block.
-                once.pass_thru
-            flexmock(package).should_receive(:run).
-                with('install', 'make', any, 'install').
-                once.pass_thru
+            if package.use_make?
+                flexmock(Autobuild).should_receive(:make_subcommand).
+                    with(package, 'build').with_block.once.pass_thru
+                flexmock(package).should_receive(:run).
+                    with('configure', any, any, any, any, package.srcdir).
+                    once.pass_thru
+                flexmock(package).should_receive(:run).
+                    with('build', 'make', any).with_block.
+                    once.pass_thru
+                flexmock(package).should_receive(:run).
+                    with('install', 'make', any, 'install').
+                    once.pass_thru
+            else
+                flexmock(package).should_receive(:run).
+                    with('configure', any, any, any, any,
+                         '-G', package.effective_generator, package.srcdir).
+                    once.pass_thru
+                build_args = ['build', 'cmake', '--build', '.', '--parallel', any]
+                if package.effective_generator.start_with?("Ninja")
+                    build_args += ['--', '-l', any]
+                end
+                flexmock(package).should_receive(:run).
+                    with(*build_args).
+                    with_block.once.pass_thru
+                flexmock(package).should_receive(:run).
+                    with('install', 'cmake', '--install', '.', '--prefix', package.prefix).
+                    once.pass_thru
+            end
             prepare_and_build_package(package)
+        end
+
+        describe "generator selection" do
+            it "uses make with the default generator on non-Windows platforms" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(false)
+                assert_nil package.effective_generator
+                assert package.use_make?
+            end
+
+            it "defaults to Ninja on Windows" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                assert_equal "Ninja", package.effective_generator
+                refute package.use_make?
+            end
+
+            it "lets the Windows default be disabled globally" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(true)
+                CMake.generator = nil
+                assert_nil package.effective_generator
+            ensure
+                CMake.remove_instance_variable(:@generator)
+            end
+
+            it "joins a generator given as an array" do
+                package.generator = %w[Unix Makefiles]
+                assert_equal "Unix Makefiles", package.effective_generator
+                assert package.use_make?
+            end
+
+            it "uses cmake --build for other generators" do
+                package.generator = "Ninja Multi-Config"
+                refute package.use_make?
+            end
+
+            it "uses the generator recorded in the CMake cache once configured" do
+                flexmock(Autobuild).should_receive(:windows?).and_return(false)
+                FileUtils.mkdir_p package.builddir
+                File.write(package.cmake_cache, "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                refute package.use_make?
+            end
+
+            it "uses make with the other GNU Makefile generators" do
+                package.generator = "MSYS Makefiles"
+                assert package.use_make?
+                package.generator = "MinGW Makefiles"
+                assert package.use_make?
+                package.generator = "NMake Makefiles"
+                refute package.use_make?
+            end
+
+            it "clears the CMake configuration if the generator changed" do
+                package.generator = "Ninja"
+                cmake_files = File.join(package.builddir, "CMakeFiles")
+                FileUtils.mkdir_p cmake_files
+                FileUtils.touch File.join(package.builddir, "Makefile")
+                File.write(package.cmake_cache,
+                           "CMAKE_GENERATOR:INTERNAL=MSYS Makefiles\n")
+                package.prepare
+                refute File.exist?(package.cmake_cache)
+                refute File.exist?(cmake_files)
+            end
+
+            it "keeps the CMake configuration if the generator is unchanged" do
+                package.generator = "Ninja"
+                FileUtils.mkdir_p package.builddir
+                FileUtils.touch File.join(package.builddir, "build.ninja")
+                File.write(package.cmake_cache, "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                flexmock(package).should_receive(:defines_changed?).and_return(false)
+                package.prepare
+                assert File.exist?(package.cmake_cache)
+            end
         end
 
         describe "test_args" do
@@ -69,6 +157,7 @@ module Autobuild
             end
 
             it "forwards arguments to make test target" do
+                package.generator = "Unix Makefiles"
                 package.test_args << "--arg" << "value with spaces"
                 package.test_utility.enabled = true
                 package.test_utility.available = true
@@ -88,6 +177,7 @@ module Autobuild
             end
 
             it "does not pass test arguments to doc target" do
+                package.generator = "Unix Makefiles"
                 package.doc_utility.enabled = true
                 package.doc_utility.available = true
                 package.doc_utility.no_results = true
@@ -102,6 +192,38 @@ module Autobuild
                                  ).once
 
                 package.with_doc.invoke
+            end
+
+            describe "with a non-Makefile generator" do
+                before do
+                    package.generator = "Ninja"
+                end
+
+                it "runs ctest with the test arguments" do
+                    package.test_args << "--arg"
+                    package.test_utility.enabled = true
+                    package.test_utility.available = true
+                    package.test_utility.no_results = true
+
+                    flexmock(package).should_receive(:run)
+                                     .with("test", "ctest", "-V", "--arg",
+                                           working_directory: package.builddir)
+                                     .once
+                    package.with_tests.invoke
+                end
+
+                it "builds the doc target with cmake --build" do
+                    package.doc_utility.enabled = true
+                    package.doc_utility.available = true
+                    package.doc_utility.no_results = true
+
+                    flexmock(package).should_receive(:run)
+                                     .with("doc", "cmake", "--build", ".",
+                                           "--target", "doc", "--parallel", any,
+                                           working_directory: package.builddir)
+                                     .once
+                    package.with_doc.invoke
+                end
             end
         end
 
