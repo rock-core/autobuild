@@ -498,9 +498,10 @@ module Autobuild
                         "If no, this update will be ignored, "\
                         "which can lead to build problems.", convert: :bool
                 else
-                    raise Autobuild::InteractionRequired, "importing #{package.name} "\
-                        "would have required user interaction and "\
-                        "allow_interactive is false"
+                    raise Autobuild::InteractionRequired, "the archive of "\
+                        "#{package.name} changed, which requires confirming the "\
+                        "deletion of #{package.srcdir}. Run interactively or set "\
+                        "AUTOBUILD_ARCHIVE_AUTOUPDATE=1"
                 end
 
                 if !response
