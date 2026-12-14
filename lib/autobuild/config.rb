@@ -369,6 +369,7 @@ module Autobuild
             end
         ensure
             Autobuild.parallel_task_manager = nil
+            invoker&.close
         end
     end
 end
