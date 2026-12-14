@@ -420,9 +420,12 @@ module Autobuild
             gitdir = File.join(path, '.git')
             path = gitdir if File.exist?(gitdir)
 
-            result = `#{Autobuild.tool(:git)} --git-dir="#{path}" rev-parse \
-                --is-bare-repository 2>&1`
-            if $CHILD_STATUS.success?
+            result, status = Open3.capture2(
+                Autobuild.tool(:git), "--git-dir", path,
+                "rev-parse", "--is-bare-repository",
+                err: File::NULL
+            )
+            if status.success?
                 if result.strip == "true"
                     [path, :bare]
                 else

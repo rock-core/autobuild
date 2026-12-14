@@ -67,6 +67,10 @@ module Autobuild
         end
 
         def python_path
+            # On Windows, the user scheme (PythonXY/site-packages) differs
+            # from the one used by setup.py install --prefix (nt scheme)
+            return File.join(prefix, 'Lib', 'site-packages') if Autobuild.windows?
+
             self.class.user_site(prefix)
         end
 

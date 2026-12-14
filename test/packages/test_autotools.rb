@@ -157,6 +157,11 @@ module Autobuild
 
             describe "autodetection of changed flags" do
                 before do
+                    # The tests generate config.status as a shell script
+                    if Autobuild.windows?
+                        skip "executing shell scripts requires a POSIX shell"
+                    end
+
                     FileUtils.mkdir_p @package.builddir
                     File.open(@package.configurestamp, 'w', 0o700) do |io|
                         io.puts "#! /bin/sh"
@@ -229,7 +234,7 @@ module Autobuild
                     @package.using[:autogen] = '/my/autogen/script'
                     @package.should_receive(:run).with(any, /libtoolize/, '--copy',
                                                        working_directory: @package.srcdir).once.globally.ordered
-                    @package.should_receive(:run).with(any, "/my/autogen/script",
+                    @package.should_receive(:run).with(any, File.expand_path("/my/autogen/script"),
                                                        working_directory: @package.srcdir).once.globally.ordered
                     @package.should_receive(:run).with(any, /configure/, any,
                                                        working_directory: @package.builddir).once.globally.ordered
@@ -245,7 +250,7 @@ module Autobuild
                     @package.using[:automake] = true
                     @package.should_receive(:run).with(any, /libtoolize/, '--copy',
                                                        working_directory: @package.srcdir).once.globally.ordered
-                    @package.should_receive(:run).with(any, "/my/autogen/script",
+                    @package.should_receive(:run).with(any, File.expand_path("/my/autogen/script"),
                                                        working_directory: @package.srcdir).once.globally.ordered
                     @package.should_receive(:run).with(any, /configure/, any,
                                                        working_directory: @package.builddir).once.globally.ordered

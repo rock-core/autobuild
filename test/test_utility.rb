@@ -76,7 +76,8 @@ module Autobuild
                     flexmock(@package)
                     @package.should_receive(:warn).with("%s: failed to call test").once
                     @package.should_receive(:warn)
-                            .with(%r{^%s: /some/dir was expected to be a directory}).once
+                            .with(/^%s: #{Regexp.quote(File.expand_path('/some/dir'))} was expected to be a directory/)
+                            .once
                     @utility.call_task_block
                 end
 

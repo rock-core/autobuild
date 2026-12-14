@@ -23,33 +23,14 @@ module Autobuild
         @msys
     end
 
-    SHELL_VAR_EXPANSION =
-        if windows? then "%%%s%%".freeze
-        else
-            "$%s".freeze
-        end
-    SHELL_SET_COMMAND =
-        if windows? then "set %s=%s".freeze
-        else
-            "%s=\"%s\"".freeze
-        end
+    SHELL_VAR_EXPANSION = "$%s".freeze
+    SHELL_SET_COMMAND = "%s=\"%s\"".freeze
     SHELL_CONDITIONAL_SET_COMMAND =
-        if windows? then "set %s=%s".freeze
-        else
-            "if test -z \"$%1$s\"; then\n  %1$s=\"%3$s\"\n"\
-            "else\n  %1$s=\"%2$s\"\nfi".freeze
-        end
+        "if test -z \"$%1$s\"; then\n  %1$s=\"%3$s\"\n"\
+        "else\n  %1$s=\"%2$s\"\nfi".freeze
     SHELL_UNSET_COMMAND = "unset %s".freeze
-    SHELL_EXPORT_COMMAND =
-        if windows? then "set %s".freeze
-        else
-            "export %s".freeze
-        end
-    SHELL_SOURCE_SCRIPT =
-        if windows? then "%s".freeze
-        else
-            '. "%s"'.freeze
-        end
+    SHELL_EXPORT_COMMAND = "export %s".freeze
+    SHELL_SOURCE_SCRIPT = '. "%s"'.freeze
 
     LIBRARY_PATH =
         if macos? then 'DYLD_LIBRARY_PATH'.freeze
@@ -107,6 +88,7 @@ module Autobuild
             @source_after = Set.new
             @inherit = true
             @inherited_variables = Set.new
+            @isolation_exceptions = Set.new
             @path_variables = Set.new
 
             @system_env = Hash.new
@@ -143,6 +125,7 @@ module Autobuild
             @source_before = Marshal.load(Marshal.dump(@source_before)) # deep copy
             @source_after = Marshal.load(Marshal.dump(@source_after)) # deep copy
             @inherited_variables = @inherited_variables.dup
+            @isolation_exceptions = @isolation_exceptions.dup
 
             @system_env = @system_env.
                 map_value { |_k, v| v&.dup }
@@ -217,6 +200,9 @@ module Autobuild
                 else
                     true
                 end
+            elsif name
+                @isolation_exceptions.include?(name) &&
+                    @inherited_variables.include?(name)
             end
         end
 
@@ -277,11 +263,21 @@ module Autobuild
 
         def init_from_env(name)
             inherited_environment[name] =
-                if inherit?(name) && (parent_env = original_env[name])
+                if inherit?(name) && (parent_env = lookup_original_env(name))
                     filter_original_env(name, parent_env.split(File::PATH_SEPARATOR))
                 else
                     Array.new
                 end
+        end
+
+        # Looks up +name+ in original_env, tolerating Windows' case-insensitive
+        # variable names (e.g. PATH vs Path), since original_env is a regular
+        # (case-sensitive) Ruby Hash built from ENV
+        def lookup_original_env(name)
+            return original_env[name] unless Autobuild.windows?
+
+            original_env[name] ||
+                original_env.find { |k, _| k.casecmp?(name) }&.last
         end
 
         def push(name, *values)
@@ -507,7 +503,9 @@ module Autobuild
         # Autobuild.inherited_environment.
         #
         # It also sources the files added by source_file
-        def export_env_sh(io, shell: 'sh')
+        def export_env_sh(io, shell: Autobuild.windows? ? 'ps1' : 'sh')
+            return export_env_ps1(io) if shell == 'ps1'
+
             export = exported_environment
             source_before(shell: shell).each do |path|
                 io.puts format(SHELL_SOURCE_SCRIPT, path)
@@ -528,6 +526,55 @@ module Autobuild
             source_after(shell: shell).each do |path|
                 io.puts format(SHELL_SOURCE_SCRIPT, path)
             end
+        end
+
+        # Generates the PowerShell equivalent of {#export_env_sh}
+        def export_env_ps1(io)
+            export = exported_environment
+            source_before(shell: 'ps1').each { |path| io.puts ". #{ps1_quote(path)}" }
+            export.unset.each do |name|
+                io.puts "Remove-Item -LiteralPath #{ps1_quote("Env:#{name}")} "\
+                        "-ErrorAction SilentlyContinue"
+            end
+            export.set.each do |name, value|
+                io.puts "#{ps1_env(name)} = #{ps1_path_list(value)}"
+            end
+            export.update.each do |name, (with_inheritance, without_inheritance)|
+                var = ps1_env(name)
+                inherited = with_inheritance.map { |v| v == "$#{name}" ? var : v }
+                io.puts "if (#{var}) {"
+                io.puts "    #{var} = #{ps1_path_list(inherited, raw: var)}"
+                io.puts "} else {"
+                io.puts "    #{var} = #{ps1_path_list(without_inheritance)}"
+                io.puts "}"
+            end
+            source_after(shell: 'ps1').each { |path| io.puts ". #{ps1_quote(path)}" }
+        end
+
+        # Quote a string as a PowerShell literal
+        #
+        # PowerShell also treats typographic single quotes as quote characters
+        def self.ps1_quote(str)
+            "'#{str.to_s.gsub(/['\u2018\u2019\u201A\u201B]/) { |q| q * 2 }}'"
+        end
+
+        def ps1_quote(str)
+            self.class.ps1_quote(str)
+        end
+
+        def ps1_env(name)
+            "${env:#{name}}"
+        end
+
+        # PowerShell expression joining +values+ with the path separator
+        #
+        # @param [String] raw a value that should be inserted as-is instead
+        #   of quoted
+        def ps1_path_list(values, raw: nil)
+            quoted = values.map { |v| v.equal?(raw) ? v : ps1_quote(v) }
+            return quoted.first || "''" if quoted.size <= 1
+
+            "@(#{quoted.join(', ')}) -join #{ps1_quote(File::PATH_SEPARATOR)}"
         end
 
         # Build an environment hash from an environment export and some initial state
@@ -725,9 +772,13 @@ module Autobuild
 
         # Updates the environment when a new prefix has been added
         def add_prefix(newprefix, includes = nil)
-            if (!includes || includes.include?('PATH')) &&
-               File.directory?("#{newprefix}/bin")
-                add_path('PATH', "#{newprefix}/bin")
+            if !includes || includes.include?('PATH')
+                # Python installs scripts in Scripts/ on Windows
+                bindirs = Autobuild.windows? ? %w[bin Scripts] : %w[bin]
+                bindirs.each do |dir|
+                    path = File.join(newprefix, dir)
+                    add_path('PATH', path) if File.directory?(path)
+                end
             end
 
             if !includes || includes.include?('PKG_CONFIG_PATH')
@@ -783,15 +834,32 @@ module Autobuild
         end
 
         def self.find_executable_in_path(file, entries)
+            candidates = executable_candidates(file)
             entries.each do |dir|
-                full = File.join(dir, file)
-                begin
-                    stat = File.stat(full)
-                    return full if stat.file? && stat.executable?
-                rescue ::Exception # rubocop:disable Lint/SuppressedException
+                candidates.each do |name|
+                    full = File.join(dir, name)
+                    begin
+                        stat = File.stat(full)
+                        return full if stat.file? && stat.executable?
+                    rescue ::Exception # rubocop:disable Lint/SuppressedException
+                    end
                 end
             end
             nil
+        end
+
+        # The file names under which the executable +file+ can be found
+        #
+        # On Windows, a command without extension resolves to the same name
+        # with any of the extensions listed in PATHEXT appended
+        def self.executable_candidates(file)
+            return [file] unless Autobuild.windows?
+
+            exts = (ENV['PATHEXT'] || '.COM;.EXE;.BAT;.CMD')
+                   .split(';').reject(&:empty?).map(&:downcase)
+            return [file] if exts.include?(File.extname(file).downcase)
+
+            [file] + exts.map { |ext| "#{file}#{ext}" }
         end
 
         def find_in_path(file, path_var = 'PATH')
@@ -806,9 +874,20 @@ module Autobuild
             nil
         end
 
+        # Disable inheritance of the caller's environment
+        #
+        # On Windows, PATH remains inherited: unlike /usr/bin on Unix, there
+        # is no small set of standard directories that provide the system
+        # tools (git, cmake, the MSVC toolchain set up by vcvars, ...)
         def isolate
-            self.inherit = false
-            push_path 'PATH', '/usr/local/bin', '/usr/bin', '/bin'
+            if Autobuild.windows?
+                inherit 'PATH'
+                @isolation_exceptions << 'PATH'
+                self.inherit = false
+            else
+                self.inherit = false
+                push_path 'PATH', '/usr/local/bin', '/usr/bin', '/bin'
+            end
         end
 
         def prepare

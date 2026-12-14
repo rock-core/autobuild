@@ -519,12 +519,12 @@ describe Autobuild::Git do
                          importer.tags(pkg)
         end
         it "fetches new tags by default" do
-            system "git", "tag", "test", chdir: @gitrepo
+            system "git", "--git-dir", @gitrepo, "tag", "test"
             assert_equal Set["third_commit", 'test'],
                          importer.tags(pkg).keys.to_set
         end
         it "does not fetch new tags if only_local: true is given" do
-            system "git", "tag", "test", chdir: @gitrepo
+            system "git", "--git-dir", @gitrepo, "tag", "test"
             assert_equal ["third_commit"],
                          importer.tags(pkg, only_local: true).keys
         end
