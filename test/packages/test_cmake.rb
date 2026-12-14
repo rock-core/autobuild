@@ -37,12 +37,13 @@ module Autobuild
             flexmock(package).should_receive(:run).
                 with('build', 'cmake', '.').
                 once.pass_thru
+            flexmock(package).should_receive(:run).
+                with('configure', any, any, any, any,
+                     '-G', package.generator, package.srcdir).
+                once.pass_thru
             if package.use_make?
                 flexmock(Autobuild).should_receive(:make_subcommand).
                     with(package, 'build').with_block.once.pass_thru
-                flexmock(package).should_receive(:run).
-                    with('configure', any, any, any, any, package.srcdir).
-                    once.pass_thru
                 flexmock(package).should_receive(:run).
                     with('build', 'make', any).with_block.
                     once.pass_thru
@@ -51,15 +52,7 @@ module Autobuild
                     once.pass_thru
             else
                 flexmock(package).should_receive(:run).
-                    with('configure', any, any, any, any,
-                         '-G', package.effective_generator, package.srcdir).
-                    once.pass_thru
-                build_args = ['build', 'cmake', '--build', '.', '--parallel', any]
-                if package.effective_generator.start_with?("Ninja")
-                    build_args += ['--', '-l', any]
-                end
-                flexmock(package).should_receive(:run).
-                    with(*build_args).
+                    with('build', 'cmake', '--build', '.', '--parallel', any, env: {}).
                     with_block.once.pass_thru
                 flexmock(package).should_receive(:run).
                     with('install', 'cmake', '--install', '.', '--prefix', package.prefix).
@@ -69,41 +62,46 @@ module Autobuild
         end
 
         describe "generator selection" do
-            it "uses make with the default generator on non-Windows platforms" do
+            before do
+                @cmake_generator_env = ENV.delete("CMAKE_GENERATOR")
+            end
+
+            after do
+                ENV["CMAKE_GENERATOR"] = @cmake_generator_env
+                CMake.generator = nil
+            end
+
+            it "defaults to Unix Makefiles on non-Windows platforms" do
                 flexmock(Autobuild).should_receive(:windows?).and_return(false)
-                assert_nil package.effective_generator
+                assert_equal "Unix Makefiles", package.generator
                 assert package.use_make?
             end
 
             it "defaults to Ninja on Windows" do
                 flexmock(Autobuild).should_receive(:windows?).and_return(true)
-                assert_equal "Ninja", package.effective_generator
+                assert_equal "Ninja", package.generator
                 refute package.use_make?
             end
 
-            it "lets the Windows default be disabled globally" do
-                flexmock(Autobuild).should_receive(:windows?).and_return(true)
-                CMake.generator = nil
-                assert_nil package.effective_generator
-            ensure
-                CMake.remove_instance_variable(:@generator)
+            it "defaults to the CMAKE_GENERATOR environment variable" do
+                ENV["CMAKE_GENERATOR"] = "Ninja Multi-Config"
+                assert_equal "Ninja Multi-Config", package.generator
             end
 
-            it "joins a generator given as an array" do
-                package.generator = %w[Unix Makefiles]
-                assert_equal "Unix Makefiles", package.effective_generator
-                assert package.use_make?
+            it "uses the global generator over the default" do
+                ENV["CMAKE_GENERATOR"] = "Ninja Multi-Config"
+                CMake.generator = "Unix Makefiles"
+                assert_equal "Unix Makefiles", package.generator
+            end
+
+            it "uses the package generator over the global one" do
+                CMake.generator = "Unix Makefiles"
+                package.generator = "Ninja"
+                assert_equal "Ninja", package.generator
             end
 
             it "uses cmake --build for other generators" do
                 package.generator = "Ninja Multi-Config"
-                refute package.use_make?
-            end
-
-            it "uses the generator recorded in the CMake cache once configured" do
-                flexmock(Autobuild).should_receive(:windows?).and_return(false)
-                FileUtils.mkdir_p package.builddir
-                File.write(package.cmake_cache, "CMAKE_GENERATOR:INTERNAL=Ninja\n")
                 refute package.use_make?
             end
 
@@ -116,16 +114,24 @@ module Autobuild
                 refute package.use_make?
             end
 
-            it "clears the CMake configuration if the generator changed" do
+            it "checks the build file of the selected generator to determine "\
+               "whether the package is configured" do
                 package.generator = "Ninja"
-                cmake_files = File.join(package.builddir, "CMakeFiles")
-                FileUtils.mkdir_p cmake_files
+                FileUtils.mkdir_p package.builddir
+                FileUtils.touch File.join(package.builddir, "Makefile")
+                refute package.configured?
+                FileUtils.touch File.join(package.builddir, "build.ninja")
+                assert package.configured?
+            end
+
+            it "deletes the build directory if the generator changed" do
+                package.generator = "Ninja"
+                FileUtils.mkdir_p package.builddir
                 FileUtils.touch File.join(package.builddir, "Makefile")
                 File.write(package.cmake_cache,
-                           "CMAKE_GENERATOR:INTERNAL=MSYS Makefiles\n")
+                           "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n")
                 package.prepare
-                refute File.exist?(package.cmake_cache)
-                refute File.exist?(cmake_files)
+                refute File.exist?(package.builddir)
             end
 
             it "keeps the CMake configuration if the generator is unchanged" do
@@ -136,6 +142,102 @@ module Autobuild
                 flexmock(package).should_receive(:defines_changed?).and_return(false)
                 package.prepare
                 assert File.exist?(package.cmake_cache)
+            end
+        end
+
+        describe "#with_build_tool_parallelism" do
+            before do
+                package.generator = "Ninja"
+                @job_server = flexmock
+                @job_server.should_receive(jobserver_auth: "fifo:/path/to/fifo")
+                           .by_default
+                flexmock(Autobuild).should_receive(:parallel_task_manager)
+                                   .and_return(flexmock(job_server: @job_server))
+                                   .by_default
+                flexmock(Autobuild).should_receive(:parallel_build_level)
+                                   .and_return(4).by_default
+                CMake.reset_ninja_detection
+            end
+
+            after do
+                CMake.reset_ninja_detection
+            end
+
+            def yielded_parallelism
+                result = nil
+                package.with_build_tool_parallelism { |*args| result = args }
+                result
+            end
+
+            def mock_ninja_version(version)
+                flexmock(package).should_receive(:run)
+                                 .with("build", "ninja", "--version")
+                                 .and_return(["#{version}\n"])
+            end
+
+            it "passes the full parallel level if not building in parallel" do
+                flexmock(Autobuild).should_receive(parallel_task_manager: nil)
+                assert_equal [["--parallel", "4"], {}], yielded_parallelism
+            end
+
+            it "makes Ninja 1.13+ a client of the job server" do
+                mock_ninja_version("1.13.1")
+                args, env = yielded_parallelism
+                assert_equal [], args
+                assert_equal "-j4 --jobserver-auth=fifo:/path/to/fifo",
+                             env["MAKEFLAGS"]
+                assert env.key?("CMAKE_BUILD_PARALLEL_LEVEL")
+                assert_nil env["CMAKE_BUILD_PARALLEL_LEVEL"]
+            end
+
+            it "uses the ninja program from the CMake cache" do
+                FileUtils.mkdir_p package.builddir
+                File.write(package.cmake_cache,
+                           "CMAKE_MAKE_PROGRAM:FILEPATH=/opt/ninja\n")
+                flexmock(package).should_receive(:run)
+                                 .with("build", "/opt/ninja", "--version")
+                                 .once.and_return(["1.13.0"])
+                assert_equal [], yielded_parallelism.first
+            end
+
+            it "takes the tokens available without waiting with older Ninja versions" do
+                mock_ninja_version("1.12.1")
+                @job_server.should_receive(:get_up_to).with(3).once
+                           .and_return("ab").ordered
+                @job_server.should_receive(:put).with("ab").once.ordered
+                assert_equal [["--parallel", "3"], {}], yielded_parallelism
+            end
+
+            it "takes the tokens available without waiting if the job server "\
+               "cannot be joined by name" do
+                @job_server.should_receive(jobserver_auth: nil)
+                @job_server.should_receive(:get_up_to).with(3).once.and_return("")
+                @job_server.should_receive(:put).with("").once
+                assert_equal [["--parallel", "1"], {}], yielded_parallelism
+            end
+
+            it "takes the tokens available without waiting for other generators" do
+                package.generator = "Unix Makefiles"
+                @job_server.should_receive(:get_up_to).with(3).once.and_return("a")
+                @job_server.should_receive(:put).with("a").once
+                assert_equal [["--parallel", "2"], {}], yielded_parallelism
+            end
+
+            it "reserves the package-specific parallel level" do
+                mock_ninja_version("1.13.1")
+                package.parallel_build_level = 2
+                @job_server.should_receive(:get).with(1).once.and_return("a").ordered
+                @job_server.should_receive(:put).with("a").once.ordered
+                assert_equal [["--parallel", "2"], {}], yielded_parallelism
+            end
+
+            it "gives the tokens back if the build fails" do
+                mock_ninja_version("1.12.1")
+                @job_server.should_receive(:get_up_to).and_return("ab")
+                @job_server.should_receive(:put).with("ab").once
+                assert_raises(RuntimeError) do
+                    package.with_build_tool_parallelism { raise "build failed" }
+                end
             end
         end
 
@@ -220,7 +322,8 @@ module Autobuild
                     flexmock(package).should_receive(:run)
                                      .with("doc", "cmake", "--build", ".",
                                            "--target", "doc", "--parallel", any,
-                                           working_directory: package.builddir)
+                                           working_directory: package.builddir,
+                                           env: {})
                                      .once
                     package.with_doc.invoke
                 end

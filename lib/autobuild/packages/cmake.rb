@@ -29,19 +29,44 @@ module Autobuild
 
             # Global default for the CMake generator to use
             #
-            # It defaults to Ninja on Windows. Otherwise, or if explicitly set
-            # to nil, the -G option is not given at all, which on Unix selects
-            # the Unix Makefiles generator
-            #
-            # Builds with non-Makefile generators do not share autobuild's job
-            # server, so concurrent package builds may run more than
-            # {Autobuild.parallel_build_level} jobs in total
+            # Unless set explicitly, it is the generator given by the
+            # CMAKE_GENERATOR environment variable if there is one, and
+            # otherwise Ninja on Windows and Unix Makefiles elsewhere
             #
             # It can be overriden on a per-package basis with CMake#generator=
             def generator
-                return @generator if defined?(@generator)
+                @generator || default_generator
+            end
 
-                "Ninja" if Autobuild.windows?
+            def default_generator
+                if (env = ENV["CMAKE_GENERATOR"]) && !env.empty?
+                    env
+                elsif Autobuild.windows?
+                    "Ninja"
+                else
+                    "Unix Makefiles"
+                end
+            end
+
+            # The version of the given ninja program, or nil if it cannot be
+            # determined
+            def ninja_version(pkg, path)
+                @ninja_version ||= {}
+                return @ninja_version[path] if @ninja_version.key?(path)
+
+                @ninja_version[path] =
+                    begin
+                        output = pkg.run("build", path, "--version").first
+                        if (m = /^(\d+(?:\.\d+)*)/.match(output.to_s))
+                            Gem::Version.new(m[1])
+                        end
+                    rescue SubcommandFailed
+                        nil
+                    end
+            end
+
+            def reset_ninja_detection
+                @ninja_version = {}
             end
 
             attr_reader :prefix_path, :module_path
@@ -300,8 +325,7 @@ module Autobuild
                     if internal_doxygen_mode?
                         run_doxygen
                     else
-                        run(utility.name, *utility_command(target, args),
-                            working_directory: builddir)
+                        run_utility_target(utility.name, target, args)
                     end
                     yield if block_given?
                 end
@@ -310,19 +334,23 @@ module Autobuild
             end
         end
 
-        # The command that builds the given utility target
+        # Build the given utility target
         #
         # With non-Makefile generators, the test target is run with ctest
         # directly, as it is the only way to pass it arguments
-        def utility_command(target, args)
+        def run_utility_target(phase, target, args)
             if use_make?
                 args = ["ARGS=#{args.map { |a| %("#{a}") }.join(' ')}"] unless args.empty?
-                [Autobuild.tool(:make), "-j#{parallel_build_level}", target, *args]
+                run(phase, Autobuild.tool(:make), "-j#{parallel_build_level}",
+                    target, *args, working_directory: builddir)
             elsif target == "test"
-                [Autobuild.tool(:ctest), *args]
+                run(phase, Autobuild.tool(:ctest), *args, working_directory: builddir)
             else
-                [Autobuild.tool(:cmake), "--build", ".", "--target", target,
-                 "--parallel", parallel_build_level.to_s]
+                with_build_tool_parallelism do |parallel_args, env|
+                    run(phase, Autobuild.tool(:cmake), "--build", ".",
+                        "--target", target, *parallel_args,
+                        working_directory: builddir, env: env)
+                end
             end
         end
 
@@ -439,30 +467,43 @@ module Autobuild
             end
         end
 
-        # Whether the builddir has been successfully configured
+        # The file whose presence shows that CMake generated the build system,
+        # or nil if it is not known for the selected generator
+        def generated_build_file
+            case generator
+            when /Makefiles/ then "Makefile"
+            when /^Ninja/ then "build.ninja"
+            end
+        end
+
+        # Whether the builddir has been successfully configured with the
+        # selected generator
         #
-        # Checks for either a Makefile (Unix Makefiles generator) or
-        # build.ninja (Ninja generator) as evidence of configuration.
+        # For generators whose output is not known, the presence of the CMake
+        # cache is used instead
         def configured?
-            File.exist?(File.join(builddir, 'Makefile')) ||
-                File.exist?(File.join(builddir, 'build.ninja'))
+            File.exist?(File.join(builddir, generated_build_file || "CMakeCache.txt"))
         end
 
         def prepare
-            # A failed initial CMake configuration leaves a CMakeCache.txt file,
-            # but no Makefile/build.ninja.
-            #
-            # Delete the CMakeCache to force reconfiguration
-            FileUtils.rm_f(cmake_cache) unless configured?
-
             # CMake refuses to reuse a build directory configured with another
             # generator, so start from scratch if the generator changed
             if generator_changed?
-                message "%s: CMake generator changed to #{effective_generator}, "\
-                        "clearing the CMake cache"
-                FileUtils.rm_f cmake_cache
-                FileUtils.rm_rf File.join(builddir, "CMakeFiles")
+                message "%s: CMake generator changed to #{generator}, "\
+                        "deleting the build directory"
+                if builddir == srcdir
+                    FileUtils.rm_f cmake_cache
+                    FileUtils.rm_rf File.join(builddir, "CMakeFiles")
+                else
+                    FileUtils.rm_rf builddir
+                end
             end
+
+            # A failed initial CMake configuration leaves a CMakeCache.txt file,
+            # but no generated build files.
+            #
+            # Delete the CMakeCache to force reconfiguration
+            FileUtils.rm_f(cmake_cache) unless configured?
 
             doc_utility.source_ref_dir = builddir
 
@@ -493,9 +534,7 @@ module Autobuild
                     all_defines.each do |name, value|
                         command << "-D#{name}=#{value}"
                     end
-                    if (cmake_generator = effective_generator)
-                        command << "-G" << cmake_generator
-                    end
+                    command << "-G" << generator
                     command << srcdir
 
                     progress_start "configuring CMake for %s",
@@ -546,13 +585,8 @@ module Autobuild
         # Run the build tool, processing its output for progress and warnings
         #
         # Makefile builds go through make_subcommand to use autobuild's job
-        # server, other generators through cmake --build
-        #
-        # Non-Makefile builds do not share autobuild's job server: each one
-        # runs up to {#parallel_build_level} jobs, regardless of how many
-        # packages are being built concurrently. Ninja is additionally given
-        # a load limit of {#parallel_build_level}, so that concurrent package
-        # builds do not oversubscribe the machine for long
+        # server, other generators through cmake --build (see
+        # {#with_build_tool_parallelism})
         def run_build(current_message)
             warning_count = 0
             output_handler = proc do |line|
@@ -574,12 +608,10 @@ module Autobuild
             if use_make?
                 Autobuild.make_subcommand(self, 'build', &output_handler)
             else
-                cmd = [Autobuild.tool(:cmake), '--build', '.',
-                       '--parallel', parallel_build_level.to_s]
-                if build_generator&.start_with?("Ninja")
-                    cmd += ['--', '-l', parallel_build_level.to_s]
+                with_build_tool_parallelism do |parallel_args, env|
+                    run('build', Autobuild.tool(:cmake), '--build', '.',
+                        *parallel_args, env: env, &output_handler)
                 end
-                run('build', *cmd, &output_handler)
             end
 
             display_make_messages(current_message)
@@ -596,41 +628,80 @@ module Autobuild
             buffer.clear
         end
 
-        # The CMake generator as a single string, or nil if CMake should use
-        # its default
-        def effective_generator
-            name = Array(generator).join(" ")
-            name unless name.empty?
+        # Minimum Ninja version that can be a client of autobuild's job server
+        NINJA_JOBSERVER_VERSION = Gem::Version.new("1.13.0")
+
+        # Yields the cmake --build arguments and the environment that control
+        # the parallelism of a non-Makefile build
+        #
+        # When building packages in parallel with Ninja 1.13 or later, Ninja
+        # joins autobuild's job server by name. Otherwise, the build
+        # gets a fixed job count: the tokens it could take from the job server
+        # without waiting, plus the one the package's build already holds.
+        # A package-specific {#parallel_build_level} is always honored.
+        def with_build_tool_parallelism
+            level = parallel_build_level
+            job_server = Autobuild.parallel_task_manager&.job_server
+            return yield(["--parallel", level.to_s], {}) unless job_server
+
+            specific_level = (level != Autobuild.parallel_build_level)
+            if !specific_level && ninja_jobserver_client?(job_server)
+                auth = job_server.jobserver_auth
+                env = {
+                    "MAKEFLAGS" => "-j#{level} --jobserver-auth=#{auth}",
+                    # cmake --build would otherwise pass -j, which disables
+                    # Ninja's job server client
+                    "CMAKE_BUILD_PARALLEL_LEVEL" => nil
+                }
+                return yield([], env)
+            end
+
+            tokens =
+                if specific_level
+                    job_server.get(level - 1)
+                else
+                    job_server.get_up_to(level - 1)
+                end
+            begin
+                yield(["--parallel", (tokens.size + 1).to_s], {})
+            ensure
+                job_server.put(tokens)
+            end
         end
 
-        # The generator recorded in the CMake cache, or nil if the package is
-        # not configured yet
-        def cached_generator
+        # Whether the build tool can be a client of the given job server
+        def ninja_jobserver_client?(job_server)
+            return false unless generator.start_with?("Ninja")
+            return false unless job_server.jobserver_auth
+
+            program = cmake_cache_value("CMAKE_MAKE_PROGRAM") || "ninja"
+            version = CMake.ninja_version(self, program)
+            version && version >= NINJA_JOBSERVER_VERSION
+        end
+
+        # The value of a variable in the CMake cache, or nil if the package is
+        # not configured or the variable is not set
+        def cmake_cache_value(name)
             return unless File.file?(cmake_cache)
 
             File.foreach(cmake_cache, encoding: "BINARY") do |line|
-                if (m = /^CMAKE_GENERATOR:INTERNAL=(.*)$/.match(line))
+                if (m = /^#{Regexp.quote(name)}:\w+=(.*)$/.match(line))
                     return m[1].strip
                 end
             end
             nil
         end
 
-        # Whether an explicitly selected generator differs from the one the
-        # build directory was configured with
-        def generator_changed?
-            explicit = effective_generator
-            cached = cached_generator
-            explicit && cached && explicit != cached
+        # The generator recorded in the CMake cache, or nil if the package is
+        # not configured yet
+        def cached_generator
+            cmake_cache_value("CMAKE_GENERATOR")
         end
 
-        # The generator the build files are, or will be, generated with
-        #
-        # Once configured, the generator CMake actually used is authoritative,
-        # as it may come from the CMAKE_GENERATOR environment variable or
-        # CMake's platform default when {#generator} is nil
-        def build_generator
-            cached_generator || effective_generator
+        # Whether the selected generator differs from the one the build
+        # directory was configured with
+        def generator_changed?
+            (cached = cached_generator) && cached != generator
         end
 
         # Generators that produce GNU Makefiles, which can be run with make and
@@ -640,8 +711,7 @@ module Autobuild
 
         # Whether the build files are Makefiles that can be run with make
         def use_make?
-            generator = build_generator
-            !generator || MAKEFILE_GENERATORS.include?(generator)
+            MAKEFILE_GENERATORS.include?(generator)
         end
 
         # Install the result in prefix
