@@ -6,23 +6,86 @@ module Autobuild
     class RakeTaskParallelism
         attr_reader :available_workers, :finished_workers, :workers, :job_server
 
+        # Implementation of the GNU make job server protocol
+        #
+        # The token pool is a pipe. Where supported, it is a named pipe (FIFO)
+        # so that clients that only support the FIFO variant of the protocol
+        # (GNU make 4.4+ and Ninja 1.13+) can use it through {#jobserver_auth},
+        # while the file descriptors {#rio} and {#wio} remain usable by older
+        # GNU make versions.
         class JobServer
             attr_reader :rio, :wio
 
+            # Path to the FIFO, or nil if the pool is an anonymous pipe
+            attr_reader :fifo_path
+
             def initialize(level)
-                @rio, @wio = IO.pipe
+                @rio, @wio = create_fifo || IO.pipe
                 # Clearing cloexec
                 rio.fcntl(Fcntl::F_SETFD, 0)
                 wio.fcntl(Fcntl::F_SETFD, 0)
-                put(level)
+                put("+" * level)
             end
 
+            def create_fifo
+                @fifo_dir = Dir.mktmpdir("autobuild-jobserver")
+                @fifo_path = File.join(@fifo_dir, "fifo")
+                File.mkfifo(@fifo_path)
+                # Opening read-write does not block waiting for the other end
+                Array.new(2) do
+                    io = File.open(@fifo_path, File::RDWR | File::BINARY)
+                    # Unlike pipes, files buffer writes, which would keep the
+                    # tokens from reaching the FIFO
+                    io.sync = true
+                    io
+                end
+            rescue NotImplementedError, SystemCallError
+                FileUtils.rm_rf(@fifo_dir) if @fifo_dir
+                @fifo_dir = @fifo_path = nil
+            end
+
+            # The value of the --jobserver-auth option that lets clients join
+            # this job server by name, or nil if they can only inherit the
+            # file descriptors {#rio} and {#wio}
+            def jobserver_auth
+                "fifo:#{fifo_path}" if fifo_path
+            end
+
+            # Take tokens from the pool, blocking until enough are available
+            #
+            # @return [String] the tokens, to be given back to {#put}
             def get(token_count = 1)
                 @rio.read(token_count)
             end
 
-            def put(token_count = 1)
-                @wio.write(" " * token_count)
+            # Take up to the given number of tokens without waiting
+            #
+            # @return [String] the tokens, to be given back to {#put}. It may
+            #   be empty if none were available
+            def get_up_to(token_count)
+                return "" if token_count <= 0
+                return "" unless IO.select([@rio], nil, nil, 0)
+
+                # Another client may have grabbed the tokens in the meantime,
+                # in which case this waits for at least one
+                @rio.readpartial(token_count)
+            end
+
+            # Put tokens back in the pool
+            #
+            # GNU make requires clients to return the exact tokens they got
+            #
+            # @param [String,Integer] tokens the tokens obtained from {#get}
+            #   or {#get_up_to}, or a count of generic tokens
+            def put(tokens = "+")
+                tokens = "+" * tokens if tokens.kind_of?(Integer)
+                @wio.write(tokens) unless tokens.empty?
+            end
+
+            def close
+                @rio.close unless @rio.closed?
+                @wio.close unless @wio.closed?
+                FileUtils.rm_rf(@fifo_dir) if @fifo_dir
             end
         end
 
@@ -31,6 +94,10 @@ module Autobuild
             @available_workers = Array.new
             @finished_workers = Queue.new
             @workers = Array.new
+        end
+
+        def close
+            job_server.close
         end
 
         def wait_for_worker_to_end(state)
@@ -199,7 +266,7 @@ module Autobuild
                 end
 
                 # Get a job server token
-                job_server.get
+                token = job_server.get
 
                 wait_for_worker_to_end(state) until finished_workers.empty?
 
@@ -213,7 +280,7 @@ module Autobuild
 
                 worker = available_workers.pop
                 state.mark_as_active(pending_task)
-                worker.queue(pending_task)
+                worker.queue(pending_task, token)
             end
 
             not_processed = tasks.find_all { |t| !t.already_invoked? }
@@ -274,8 +341,8 @@ module Autobuild
                 @input = Queue.new
                 @thread = Thread.new do
                     loop do
-                        task = @input.pop
-                        do_task(task)
+                        task, token = @input.pop
+                        do_task(task, token)
                     end
                 end
             end
@@ -286,7 +353,7 @@ module Autobuild
                 task.send(:execute, task_args)
             end
 
-            def do_task(task)
+            def do_task(task, token = "+")
                 @last_error = nil
                 Worker.execute_task(task)
                 @last_finished_task = task
@@ -294,7 +361,7 @@ module Autobuild
                 @last_finished_task = task
                 @last_error = e
             ensure
-                job_server.put
+                job_server.put(token)
                 @finished_workers.push(self)
             end
 
@@ -302,8 +369,8 @@ module Autobuild
                 [@last_finished_task, @last_error]
             end
 
-            def queue(task)
-                @input.push(task)
+            def queue(task, token = "+")
+                @input.push([task, token])
             end
         end
 

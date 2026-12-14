@@ -64,7 +64,6 @@ module Autobuild
     end
 
     def self.invoke_make_parallel(pkg, cmd_path = Autobuild.tool(:make))
-        reserved = nil
         return yield unless make_has_j_option?(pkg, cmd_path)
 
         manager = Autobuild.parallel_task_manager
@@ -76,13 +75,12 @@ module Autobuild
             pkg.parallel_build_level != Autobuild.parallel_build_level
         )
         if !make_has_gnumake_jobserver?(pkg, cmd_path) || specific_parallel_level
-            reserved = pkg.parallel_build_level
             # Account for the one token autobuild uses
+            tokens = job_server.get(pkg.parallel_build_level - 1)
             begin
-                job_server.get(reserved - 1)
                 return yield("-j#{pkg.parallel_build_level}")
             ensure
-                job_server.put(reserved - 1)
+                job_server.put(tokens)
             end
         end
 

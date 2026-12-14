@@ -2,6 +2,64 @@ require 'autobuild/test'
 
 module Autobuild
     describe RakeTaskParallelism do
+        describe RakeTaskParallelism::JobServer do
+            before do
+                @job_server = RakeTaskParallelism::JobServer.new(3)
+            end
+
+            after do
+                @job_server.close
+            end
+
+            it "gives back the tokens it got" do
+                @job_server.put("x")
+                assert_equal "+++x", @job_server.get(4)
+                @job_server.put("+x+")
+                assert_equal "+x+", @job_server.get(3)
+            end
+
+            it "accepts a count of generic tokens" do
+                @job_server.put(2)
+                assert_equal "+++++", @job_server.get(5)
+            end
+
+            it "returns the tokens available without waiting" do
+                assert_equal "++", @job_server.get_up_to(2)
+                assert_equal "+", @job_server.get_up_to(5)
+                assert_equal "", @job_server.get_up_to(5)
+                assert_equal "", @job_server.get_up_to(0)
+            end
+
+            it "makes the token pool available as a FIFO" do
+                skip "no FIFO support on this platform" if Autobuild.windows?
+
+                assert File.pipe?(@job_server.fifo_path)
+                assert_equal "fifo:#{@job_server.fifo_path}",
+                             @job_server.jobserver_auth
+                File.open(@job_server.fifo_path, File::RDWR) do |io|
+                    assert_equal "++", io.read(2)
+                    io.write("x")
+                end
+                assert_equal "+x", @job_server.get(2)
+            end
+
+            it "falls back to an anonymous pipe without FIFO support" do
+                @job_server.close
+                flexmock(File).should_receive(:mkfifo).and_raise(NotImplementedError)
+                @job_server = RakeTaskParallelism::JobServer.new(1)
+                assert_nil @job_server.jobserver_auth
+                assert_equal "+", @job_server.get
+            end
+
+            it "removes the FIFO when closed" do
+                skip "no FIFO support on this platform" if Autobuild.windows?
+
+                path = @job_server.fifo_path
+                @job_server.close
+                refute File.exist?(path)
+            end
+        end
+
         describe '#invoke_parallel' do
             before do
                 @tasks = (0...10).map { |i| Rake::Task.define_task(i.to_s) }
@@ -13,6 +71,10 @@ module Autobuild
                 @tasks[2].enhance([@tasks[3]])
 
                 @recorder = flexmock
+            end
+
+            after do
+                @runner.close
             end
 
             it 'yields completed tasks in the main thread' do

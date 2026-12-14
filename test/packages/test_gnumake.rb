@@ -143,9 +143,9 @@ module Autobuild
             it "allocates the tokens statically if make has no job server support" do
                 Autobuild.should_receive(:make_has_j_option?).and_return(true)
                 Autobuild.should_receive(:make_has_gnumake_jobserver?).and_return(false)
-                @job_server.should_receive(:get).with(1).once.globally.ordered
+                @job_server.should_receive(:get).with(1).once.globally.ordered.and_return("x")
                 @recorder.should_receive(:record).with(["-j2"]).once.globally.ordered
-                @job_server.should_receive(:put).with(1).once.globally.ordered
+                @job_server.should_receive(:put).with("x").once.globally.ordered
                 Autobuild.invoke_make_parallel(@pkg, 'toolpath') do |*args|
                     @recorder.record(args)
                 end
@@ -155,9 +155,9 @@ module Autobuild
                 Autobuild.should_receive(:make_has_j_option?).and_return(true)
                 Autobuild.should_receive(:make_has_gnumake_jobserver?).and_return(true)
                 Autobuild.should_receive(parallel_build_level: 4)
-                @job_server.should_receive(:get).with(1).once.globally.ordered
+                @job_server.should_receive(:get).with(1).once.globally.ordered.and_return("x")
                 @recorder.should_receive(:record).with(["-j2"]).once.globally.ordered
-                @job_server.should_receive(:put).with(1).once.globally.ordered
+                @job_server.should_receive(:put).with("x").once.globally.ordered
                 Autobuild.invoke_make_parallel(@pkg, 'toolpath') do |*args|
                     @recorder.record(args)
                 end
