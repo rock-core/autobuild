@@ -71,6 +71,20 @@ module Autobuild
                 @utility.source_dir = '/some/dir'
             end
 
+            it "records utility execution, including a failure" do
+                @utility.no_results = true
+                task = @utility.task { raise "failed" }
+                task.invoke
+                assert_operator @package.phase_durations.fetch("test"), :>=, 0
+            end
+
+            it "does not record a disabled utility" do
+                @utility.no_results = true
+                @utility.enabled = false
+                @utility.task {}.invoke
+                refute @package.phase_durations.key?("test")
+            end
+
             describe 'with a result directory' do
                 it 'warns if the block did not create the output directory' do
                     flexmock(@package)

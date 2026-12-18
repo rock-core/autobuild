@@ -2,6 +2,45 @@ require 'autobuild/test'
 
 module Autobuild
     describe Package do
+        describe "phase durations" do
+            before do
+                @package = Package.new("timed")
+            end
+
+            it "records completed and failed build actions without timing unrelated tasks" do
+                @package.task("timed-prepare") {}.invoke
+                @package.task("timed-other") {}.invoke
+                failing = @package.task("timed-build") { raise "failed" }
+                assert_raises(RuntimeError) { failing.invoke }
+                assert_operator @package.phase_durations.fetch("build"), :>=, 0
+                assert_equal ["build"], @package.phase_durations.keys
+            end
+
+            it "does not time disabled actions" do
+                @package.disable
+                @package.task("timed-build") {}.invoke
+                assert_empty @package.phase_durations
+            end
+
+            it "does not time up-to-date build stamps" do
+                FileUtils.mkdir_p(File.dirname(@package.installstamp))
+                FileUtils.touch(@package.installstamp)
+                @package.file(@package.installstamp) { flunk "stamp was up to date" }.invoke
+                assert_empty @package.phase_durations
+            end
+
+            it "sums elapsed time across successful and failing actions" do
+                times = [1.0, 1.5, 3.0, 5.0]
+                Process.stub(:clock_gettime, ->(*) { times.shift }) do
+                    @package.measure_phase("build") {}
+                    assert_raises(RuntimeError) do
+                        @package.measure_phase("build") { raise "failed" }
+                    end
+                end
+                assert_equal 2.5, @package.phase_durations["build"]
+            end
+        end
+
         describe "#apply_env" do
             attr_reader :package, :env
 

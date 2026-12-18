@@ -109,7 +109,7 @@ module Autobuild
                     @installed = false
                     catch(:disabled) do
                         package.isolate_errors do
-                            call_task_block(&block)
+                            package.measure_phase(name) { call_task_block(&block) }
                         end
                     end
                 end

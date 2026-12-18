@@ -64,6 +64,9 @@ module Autobuild
         # Some statistics about the commands that have been run
         attr_reader :statistics
 
+        # Elapsed time spent executing package actions, by phase
+        attr_reader :phase_durations
+
         EnvOp = Struct.new :type, :name, :values # rubocop:disable Lint/StructNewOverride
 
         # List of environment values added by this package with {#env_add},
@@ -75,6 +78,16 @@ module Autobuild
         def add_stat(phase, duration)
             @statistics[phase] ||= 0
             @statistics[phase] += duration
+        end
+
+        def measure_phase(phase)
+            started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            yield
+        ensure
+            duration = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at
+            @phase_durations_mutex.synchronize do
+                @phase_durations[phase] = (@phase_durations[phase] || 0) + duration
+            end
         end
 
         # Absolute path to the source directory. See #srcdir=
@@ -141,6 +154,8 @@ module Autobuild
             @dependencies = Array.new
             @provides = Array.new
             @statistics = Hash.new
+            @phase_durations = Hash.new
+            @phase_durations_mutex = Mutex.new
             @parallel_build_level = nil
             @failures = Array.new
             @post_install_blocks = Array.new
@@ -588,6 +603,20 @@ module Autobuild
 
         module TaskExtension
             attr_accessor :package
+
+            def execute(*args)
+                return super unless package && !package.failed? && !disabled? &&
+                                    !actions.empty? && !application.options.dryrun
+
+                stamps = %i[configurestamp buildstamp installstamp]
+                names = %w[prepare build install].map { |stage| "#{package.name}-#{stage}" }
+                build_stamp = stamps.any? do |stamp|
+                    package.respond_to?(stamp) && name == package.public_send(stamp)
+                end
+                return super unless build_stamp || names.include?(name)
+
+                package.measure_phase("build") { super }
+            end
 
             def disabled?
                 if @disabled.nil? && package
